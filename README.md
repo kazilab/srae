@@ -7,16 +7,16 @@ interpretable order-two functional-ANOVA model
 f(x) = intercept + sum_j f_j(x_j) + sum_(j,k in S) f_jk(x_j, x_k)
 ```
 
-with penalized-spline main effects and a small set of automatically screened pairwise tensor interactions. Continuous roughness precisions, null-space shrinkage precisions, and (for Gaussian regression) residual variance are estimated from a marginal-likelihood objective. Gaussian regression uses exact posterior moments and EM updates conditional on the finite basis. Binary classification uses a Laplace approximation and posterior-moment fixed-point updates.
+with penalized-spline main effects and a small set of automatically screened pairwise tensor interactions. Continuous roughness precisions, null-space shrinkage precisions, and (for Gaussian regression) residual variance are estimated from a marginal-likelihood objective. Gaussian regression uses exact posterior moments and EM updates conditional on the finite basis. Binary classification uses a Laplace approximation and directly optimizes its reported Laplace objective over log precisions.
 
 The package is best understood as an implementation-level synthesis of established GAM, penalized-spline, empirical-Bayes, and functional-ANOVA ideas. Its distinctive algorithmic element is the following workflow:
 
 1. fit empirical-Bayes spline main effects;
-2. score purified low-rank tensor candidates with a conditional residual marginal-likelihood calculation;
-3. retain candidates above a fixed structural threshold; and
-4. refit the selected main and interaction blocks jointly.
+2. score purified low-rank tensor candidates with a conditional marginal-likelihood calculation under the likelihood being fitted — an exact Gaussian evidence gain for regression, a Laplace evidence gain for the block fitted inside the linear predictor for classification;
+3. admit the best candidate above a fixed structural threshold, refit, and rescore the rest against the updated residuals, so that a strong surface does not lend signal to the pairs it shares a feature with; and
+4. repeat until nothing clears the threshold, then report the joint refit.
 
-The residual score is not an exact Bayes factor for the complete model, especially for classification. Basis resolution, candidate-pair caps, evidence thresholds, and maximum interaction counts remain structural settings.
+The score conditions on the fit it was measured against, so it is not an exact Bayes factor for the complete model; it runs below what a joint refit yields. Basis resolution, candidate-pair caps, evidence thresholds, and maximum interaction counts remain structural settings.
 
 ## Installation
 
@@ -37,6 +37,32 @@ Requires Python 3.12+, numpy 2.5+, scipy 1.18+, pandas 3.0+, matplotlib 3.11+,
 and scikit-learn 1.9+. The interpreter floor follows from the dependency floors
 — numpy 2.5 and scipy 1.18 both require Python 3.12 — not from any language
 feature SRAE uses.
+
+## Local web application
+
+On Windows, run `start-srae.cmd` from the project folder and open
+`http://127.0.0.1:8770`. The workbench supports CSV/TSV uploads,
+background regression and binary-classification fits, held-out metrics,
+effect curves, interaction surfaces, saved-model prediction and downloads.
+It uses a dedicated environment and data folder. See the
+[local app guide](webapp/README.md) for setup, interpretation and limits.
+Accounts are enabled by default, with private workspaces, a versioned privacy
+notice, account-data export/deletion and email password recovery. The approved
+SMTP/operator settings are reused from AlphaML; its user accounts remain separate.
+SRAE's privacy contact is `srae@kazilab.se`.
+
+With Docker:
+
+```powershell
+.\start-srae-docker.cmd
+```
+
+The helper builds/starts Docker with the approved AlphaML SMTP settings. The
+container publishes port 8770 on loopback only. Open `http://127.0.0.1:8770`.
+See [account configuration](webapp/ACCOUNTS.md) for the canonical reset-link URL
+and HTTPS cookie settings when deploying later. Uploads and job artifacts persist in `web_data/`. Do not run
+the Windows launcher and the container against the same data folder at the
+same time.
 
 ## Minimal use
 
@@ -142,22 +168,27 @@ columns > `x0…xp`). The `feature_names` *constructor parameter* is never writt
 - an evidence or surrogate-evidence trace;
 - Gaussian predictive intervals or Laplace-moderated binary probabilities.
 
-These uncertainty summaries condition on estimated hyperparameters, the selected interaction set, and the fixed basis. They do not propagate interaction-selection uncertainty.
+These uncertainty summaries condition on estimated hyperparameters, the selected interaction set, and the fixed basis. They do not propagate interaction-selection uncertainty. Measured cost of that, at nominal 90% on a 5-feature additive truth over 12 replicates: forcing all ten candidate pairs into the model loses about 2 coverage points at `n=100` and 0.3 at `n=400`. At the default threshold, where a purely additive truth admits 0.03–0.05 pairs per fit, the cost is not separable from the small-`n` shortfall below.
 
-**Intervals are optimistic at small `n`.** On a well-specified Gaussian design (smooth additive truth, true `sigma^2 = 0.25`), nominal 90% predictive intervals covered, over 40 replicates:
+**Intervals can be optimistic at small `n`.** Point-estimate intervals condition
+on the fitted smoothing parameters, so they do not account for uncertainty in
+those parameters. This is a known limitation of empirical-Bayes GAM intervals;
+it is not fixed by an ad-hoc degrees-of-freedom correction.
 
-| `n_train` | coverage | `sigma2_` (true 0.25) |
-| --- | --- | --- |
-| 60 | 86.3% | 0.225 |
-| 100 | 88.5% | 0.238 |
-| 200 | 89.2% | 0.245 |
-| 400 | 89.7% | 0.250 |
+`python benchmarks/run_coverage_sweep.py` is the reproducible coverage
+experiment. Its default target is *in-support* coverage: fresh Gaussian test
+covariates are conditioned to lie inside the observed training range, so spline
+extrapolation is not conflated with interval calibration. `--test-domain
+population` instead reports an extrapolation-mixed result explicitly. For the
+scale-integrated comparison, every replicate must clear the printed ESS and
+split-Rhat thresholds or the script marks the aggregate as invalid and exits
+non-zero. Earlier fixed SI percentages were withdrawn because they used short,
+non-converged chains and did not make this support distinction.
 
-Reproduce with `python benchmarks/run_coverage_sweep.py`, which uses the same design as `TestCoverage` in the test suite.
-
-Coverage is essentially nominal by `n ≈ 200`. The shortfall is not a missing degrees-of-freedom correction — `sigma2_` already equals `RSS / (n - edf)` at the EM fixed point — but unpropagated *smoothing-parameter* uncertainty, a known limitation of empirical-Bayes GAM intervals. Integrating that scale recovers most of it: `SRAERegressorSI` reached 89.9% at `n = 100` against 88.5% for the Type-II estimator. Prefer the scale-integrated variants when calibration matters at small `n`.
-
-Because the truth here is smooth, additive and well specified, these are best-case figures — an upper bound on what to expect from correlated or misspecified real data.
+Scale integration is intended to propagate a global hyperparameter scale, but
+it is not a blanket calibration guarantee. Regenerate the benchmark with valid
+diagnostics for the design at hand and validate on the target population before
+making a calibration claim.
 
 ## Estimator variants
 
@@ -188,19 +219,24 @@ See `docs/user_guide/variants.rst` for the mathematics of each axis.
 Every measurement quoted in this project is reproduced by a committed script in
 `benchmarks/`: [`RESULTS.md`](benchmarks/RESULTS.md) from
 `run_benchmarks.py` (four public datasets, five-fold cross-validation, fixed
-seed, regenerated for 0.0.10), and the coverage table above from
-`run_coverage_sweep.py`. Nothing is cited that cannot be regenerated. TabPFN is
-absent from the current benchmark run: it needs a gated download and local
-weights, so the script skips it and the header records that.
+seed). [`RESULTS.md`](benchmarks/RESULTS.md) is currently stamped for
+**0.0.10**; 0.0.11–0.0.12 changed screening defaults that affect selected
+pairs at `p >= 10` (three of the four datasets), so regenerate with
+`python benchmarks/run_benchmarks.py` before quoting pooled-vs-Type-II or
+SI numbers as current. The diagnostic-gated coverage experiment is
+`run_coverage_sweep.py`. TabPFN is absent from the current benchmark run:
+it needs a gated download and local weights, so the script skips it and the
+header records that.
 
 ## Important limitations
 
 - The model is restricted to smooth main effects and selected pairwise interactions.
-- Interaction discovery is greedy and conditional on the main-effect fit.
-- Product-correlation pre-ranking can miss interactions that are symmetric, masked, or poorly represented by a centered product.
+- Interaction discovery is greedy: blocks are admitted one at a time, each scored conditionally on the fit so far.
+- The candidate pre-filter scores a quadratic tensor surrogate, so it sees interactions that are even in either argument, but a surface orthogonal to every degree-two product can still be dropped before it is scored. Raise `max_screen_pairs` to `C(p,2)` to disable it.
 - `interaction_gain_threshold` remains tied to the structural settings — marginal resolution, purification, and the isotropic combination of second derivatives — even though since 0.0.8 it no longer depends on how the marginals are parametrized.
-- Conditional residual screening leaks: when a strong interaction is present, pairs sharing a feature with it score above the threshold too. The genuine pair ranks far higher, but `max_interactions` is what bounds the consequence.
-- Interaction screening has markedly less power under a Bernoulli likelihood than a Gaussian one. On a design where the planted pair is recovered at n=80 for regression, classification did not select it until roughly n=400. An empty `interactions_` on a small classification problem indicates lack of power, not absence of structure.
+- Screening holds the main coefficients and their hyperparameters fixed within a round, so the gain usually understates the evidence change a joint refit produces — by 9–15% on measured planted pairs, typically from below. That inequality is not universal: a candidate that mostly redistributes main-effect signal can score a small positive conditional gain while a joint refit lowers the evidence.
+- Auto-dispatch gives features with at most `max_linear_card` distinct values a single column linear in their numeric codes, which fits a nominal or non-monotone effect as flat. `fit` warns and lists them in `needs_factor_`, but does not change the basis for you.
+- Interaction screening has markedly less power under a Bernoulli likelihood than a Gaussian one. On a design where the planted pair is recovered at n=80 for regression, classification needed n≈150 over four seeds, and the test fixtures use n=400 for margin. This is a property of binary observations rather than of the score: making the screen likelihood-coherent in 0.0.11 left the detection sizes unchanged. An empty `interactions_` on a small classification problem indicates lack of power, not absence of structure.
 - The logistic procedure is approximate; evidence monotonicity is not guaranteed by the Gaussian EM argument.
 - Multiclass *structure* — which blocks, which interaction pairs — is still
   discovered with independent one-vs-rest Bernoulli fits; only the refit is
@@ -209,8 +245,7 @@ weights, so the script skips it and the header records that.
   warning, because its Hessian is that square. Such fits fall back to the
   `normalized_ovr` link, as do the pooled and scale-integrated variants, which
   keep their own multiclass paths.
-- The current implementation uses dense linear algebra and rejects neither sparse input nor NaN/inf explicitly — such input fails inside numpy rather than with a scikit-learn-standard error.
-- Input imputation, encoding, and leakage-safe preprocessing are external responsibilities.
+- The current implementation uses dense linear algebra and rejects sparse input and non-finite values at the boundary with an explicit error. Input imputation, encoding, and leakage-safe preprocessing remain external responsibilities.
 
 ## Repository layout
 
@@ -240,9 +275,13 @@ CHANGELOG.md                   release history and behaviour changes
 ## Changelog
 
 Release history, including behaviour changes that alter fitted results, is in
-[`CHANGELOG.md`](CHANGELOG.md). Read it before upgrading. Two recent defaults
-changed fitted results: 0.0.10 made multiclass estimation a joint multinomial
-Laplace fit, which changes every multiclass probability and `evidence_`;
+[`CHANGELOG.md`](CHANGELOG.md). Read it before upgrading. Several recent
+defaults changed fitted results: 0.0.12 fixed three screening defects, so
+selected interaction sets change at `p >= 10` and on any design where a strong
+interaction is present; 0.0.11 made classification screening use the Bernoulli
+likelihood, changing selected pairs and `screen_gain` for classifiers; 0.0.10
+made multiclass estimation a joint multinomial Laplace fit, which changes every
+multiclass probability and `evidence_`;
 0.0.8 replaced the tensor interaction penalty with the
 surface roughness, making the screening gain independent of the marginal basis;
 0.0.7 replaced the spline roughness penalty with the exact `∫(f'')²`. Both move
@@ -265,14 +304,18 @@ Alongside those, one group of tests exists specifically to pin *mathematical* pr
 | `TestRoughnessPenalty` | the spline penalty equals `∫(f'')²` against quadrature; its null space is exactly the straight lines; fits are invariant to the units of `x` |
 | `TestTensorPenalty` | the tensor penalty equals its double integral; the screening gain is invariant to the marginal basis, which the pre-0.0.8 ridge was not |
 | `TestJointMultinomial` | analytic gradient and Hessian against finite differences; exact reduction to the logistic engine at `K = 2`; invariance to class relabelling |
+| `TestLogisticScreen` | the classification gain equals the Laplace formula at its own MAP, never exceeds a joint logistic refit, and beats the pre-0.0.11 Gaussian screen under class imbalance |
+| `TestScreenPreFilter` | an interaction even in both arguments survives a 66-to-4 candidate cut, and the pre-0.0.12 product statistic is measured missing it on the same data |
+| `TestScreenReScreening` | only the genuine pair is admitted where leakage puts three above threshold on the first pass, and two real interactions are still both recovered |
+| `TestLinearBlockMisfit` | `needs_factor_` fires on non-monotone low-cardinality effects and stays silent on linear ones, on irrelevant ones, and under an explicit `feature_types` |
+| `TestPostSelectionCoverage` | interval coverage with screening active, which every other coverage test disables |
 
 Thresholds in the statistical tests are intentionally loose: they encode defensible properties, not paper-grade benchmarks. Real datasets, distribution shift, and formal FDR calibration remain external validation responsibilities.
 
 ## Verification status
 
-- `pytest`: 559 tests pass (96 skipped) across the supported interpreter range, Python 3.12 and 3.13, against the declared dependency floors (numpy 2.5, scipy 1.18, pandas 3.0, matplotlib 3.11, scikit-learn 1.9). Both versions are audited directly, and the suite is also run from the built sdist; `.github/workflows/ci.yml` runs the whole matrix on every push and pull request. Skips are deliberate regressor-x-classification and classifier-x-regression exclusions.
-- `sphinx-build -W`: documentation builds with zero warnings; 24 documentation doctests pass.
-- `sklearn.utils.estimator_checks.check_estimator`: the parameter-handling checks — including `check_dont_overwrite_parameters` and `check_estimators_overwrite_params` — pass across all eight public estimators and are pinned by regression tests. Exact totals are intentionally not stated because scikit-learn changes its check inventory between releases.
-- Remaining `check_estimator` failures are absent input validation: sparse input, NaN/inf rejection, `NotFittedError` versus `RuntimeError`, and 1-D/2-D `y` handling. These are known gaps, not silent misbehaviour.
+- `pytest`: the suite runs across the supported interpreter range, Python 3.12 and 3.13, against the declared dependency floors (numpy 2.5, scipy 1.18, pandas 3.0, matplotlib 3.11, scikit-learn 1.9). Both versions are audited directly, and the suite is also run from the built sdist; `.github/workflows/ci.yml` runs the matrix on every push and pull request. Skips are deliberate regressor-x-classification and classifier-x-regression exclusions.
+- `sphinx-build -W`: documentation builds with zero warnings; documentation doctests pass.
+- `sklearn.utils.estimator_checks.check_estimator`: the parameter-handling checks — including `check_dont_overwrite_parameters` and `check_estimators_overwrite_params` — pass across all eight public estimators and are pinned by regression tests. Exact totals are intentionally not stated because scikit-learn changes its check inventory between releases. Sparse input and NaN/inf are refused at the boundary; a remaining gap is `NotFittedError` versus `RuntimeError` on unfitted calls.
 
 MIT license. For the installed version, see `srae.__version__`.

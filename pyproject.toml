@@ -41,6 +41,7 @@ version = { attr = "srae._metadata.VERSION" }
 
 [tool.setuptools.packages.find]
 include = ["srae*"]
+exclude = ["srae_evaluation*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
