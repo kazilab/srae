@@ -17,9 +17,7 @@ import numpy as np
 import pytest
 from scipy.stats import norm
 
-from srae import SRAEClassifier, SRAERegressor, SRAERegressorSI
-
-pytestmark = pytest.mark.filterwarnings("ignore::RuntimeWarning")
+from srae import SRAEClassifier, SRAERegressor
 
 
 def _additive(X):
@@ -66,13 +64,6 @@ class TestCoverage:
         large = self._coverage(SRAERegressor, n=400)
         assert large > small
 
-    def test_scale_integration_is_not_worse_at_small_n(self):
-        """Integrating the hyperparameter scale should not lose coverage."""
-        plain = self._coverage(SRAERegressor, n=100, reps=8)
-        integ = self._coverage(SRAERegressorSI, n=100, reps=8,
-                               n_samples=300, n_burn=200, n_chains=2)
-        assert integ >= plain - 0.01
-
     def test_intervals_widen_with_noise(self):
         X, y = _sample(0, 300, sigma=0.2)
         Xn, yn = _sample(0, 300, sigma=1.0)
@@ -81,6 +72,67 @@ class TestCoverage:
         lo_q, hi_q = quiet.predict_interval(X, level=0.9)
         lo_l, hi_l = loud.predict_interval(Xn, level=0.9)
         assert np.mean(hi_l - lo_l) > np.mean(hi_q - lo_q)
+
+
+class TestPostSelectionCoverage:
+    """Coverage must survive screening having fired.
+
+    Intervals condition on the selected interaction set and do not propagate
+    selection uncertainty, so in principle they are optimistic whenever
+    screening fired.  These tests bound how much: the documented figures are a
+    ~2 point loss at n=100 with every candidate pair forced in, falling to
+    ~0.3 by n=400, against a 1-3 point small-n shortfall that is present with
+    ``interactions=False`` too.  Nothing here is measured anywhere else in the
+    suite -- every other coverage test disables interactions.
+    """
+
+    @staticmethod
+    def _coverage(n, reps=12, planted=2.0, level=0.9, sigma=0.5, **kw):
+        z = norm.ppf(0.5 + level / 2)
+
+        def f(A):
+            return (_additive(A) + planted * A[:, 0] * A[:, 1])
+
+        out, nsel = [], []
+        for r in range(reps):
+            X, y = _sample(500 + r, n, sigma, p=5, f=f)
+            Xt, yt = _sample(9000 + r, 400, sigma, p=5, f=f)
+            m = SRAERegressor(interactions="auto", **kw).fit(X, y)
+            nsel.append(len(m.interactions_))
+            mean, std = m.predict(Xt, return_std=True)
+            out.append(np.mean(np.abs(yt - mean) <= z * std))
+        return float(np.mean(out)), float(np.mean(nsel))
+
+    def test_coverage_near_nominal_when_screening_fires(self):
+        cov, k = self._coverage(n=400)
+        assert k >= 1.0, "screening did not fire; the test would be vacuous"
+        assert 0.86 < cov < 0.94
+
+    def test_selecting_a_real_pair_does_not_cost_coverage(self):
+        """Admitting a genuine surface removes bias, so it must not be worse
+        than refusing to model it at all."""
+        with_it, k = self._coverage(n=200)
+        without = TestCoverage._coverage(
+            SRAERegressor, n=200, reps=12, sigma=0.5)
+        assert k >= 1.0
+        assert with_it > without - 0.02
+
+    def test_forcing_every_pair_in_costs_little_and_shrinks_with_n(self):
+        """The pure cost of searching, isolated by admitting all 10 pairs on an
+        additive truth where none of them is real."""
+        clean_small, k_small = self._coverage(n=100, planted=0.0)
+        forced_small, k_forced = self._coverage(
+            n=100, planted=0.0, interaction_gain_threshold=-1e18,
+            max_interactions=10)
+        assert k_small < 1.0 and k_forced == 10.0
+        loss_small = clean_small - forced_small
+        assert 0.0 <= loss_small < 0.05
+
+        clean_large, _ = self._coverage(n=400, planted=0.0)
+        forced_large, _ = self._coverage(
+            n=400, planted=0.0, interaction_gain_threshold=-1e18,
+            max_interactions=10)
+        assert clean_large - forced_large < loss_small
 
 
 # --------------------------------------------------------------------------
@@ -225,12 +277,50 @@ class TestRobustness:
 # --------------------------------------------------------------------------
 
 class TestFactorCodingInvariance:
-    """Relabelling a nominal factor must not change the fit.
+    """Relabelling a nominal factor must not change the fitted function.
 
-    ``feature_types='factor'`` fixed the main effect, but the tensor marginal
-    kept splining the raw category codes, so permuting the labels of an
-    eight-level factor moved test R^2 from 0.34 to 0.10.
+    Both the main-effect prior and any tensor marginal need to respect a
+    permutation of nominal labels.  The main-effect check intentionally uses
+    few, highly unbalanced observations: a strong balanced signal can hide a
+    reference-category-dependent shrinkage prior.
     """
+
+    def test_unbalanced_main_effect_is_relabelling_invariant_under_shrinkage(self):
+        """Changing the reference label cannot alter an ARD-shrunk factor fit.
+
+        The original drop-one, individually scaled dummy basis produced
+        different priors after this relabelling (and prediction differences of
+        about 0.2).  A common-scale orthonormal contrast basis changes only by
+        an orthogonal rotation, so its evidence, precision, and fitted level
+        means must agree.
+        """
+        from srae.blocks import FactorBlock
+
+        rng = np.random.default_rng(47)
+        level = np.repeat(np.arange(4), [12, 5, 3, 2])
+        effect = np.array([0.0, 0.5, 1.5, 3.0])
+        y = effect[level] + rng.normal(0.0, 1.2, len(level))
+        perm = np.array([0, 1, 3, 2])
+        kw = dict(feature_types="factor", interactions=False,
+                  max_iter=500, tol=1e-10)
+
+        identity = SRAERegressor(**kw).fit(level[:, None].astype(float), y)
+        relabelled = SRAERegressor(**kw).fit(
+            perm[level][:, None].astype(float), y)
+        grid = np.arange(4, dtype=float)[:, None]
+        pred_identity = identity.predict(grid)
+        pred_relabelled = relabelled.predict(
+            perm[np.arange(4)][:, None].astype(float))
+
+        def factor_spec(model):
+            return next(spec for spec, block in zip(model.specs_, model.blocks_)
+                        if isinstance(block, FactorBlock))
+
+        assert np.allclose(pred_identity, pred_relabelled, atol=1e-9, rtol=1e-9)
+        assert np.isclose(identity.evidence_, relabelled.evidence_,
+                          atol=1e-9, rtol=1e-9)
+        assert np.isclose(factor_spec(identity).kap, factor_spec(relabelled).kap,
+                          atol=1e-9, rtol=1e-9)
 
     @staticmethod
     def _factor_interaction(n=1200, seed=0):

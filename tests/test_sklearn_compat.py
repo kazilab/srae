@@ -214,10 +214,11 @@ class TestIntegration:
 class TestCheckEstimator:
     """Pin the checks SRAE already satisfies so they cannot silently regress.
 
-    SRAE deliberately does not implement sklearn's input-validation contract
-    (sparse input, NaN/inf rejection, ``NotFittedError``), so a subset of
-    ``check_estimator`` is expected to fail.  This test asserts only that the
-    parameter-handling checks -- the ones the 0.0.6 fixes addressed -- pass.
+    Sparse input and NaN/inf are refused at the boundary; unfitted calls still
+    raise ``RuntimeError`` rather than sklearn's ``NotFittedError``, so a
+    subset of ``check_estimator`` can still fail.  This test asserts only that
+    the parameter-handling checks -- the ones the 0.0.6 fixes addressed --
+    pass.
     """
 
     REQUIRED = [

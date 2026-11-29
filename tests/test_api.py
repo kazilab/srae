@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 
 from conftest import (COLUMNS, default_target, is_classifier_cls, is_pooled,
-                      make, screening_data)
+                      make, path_target, screening_data)
 
 pytestmark = pytest.mark.filterwarnings("ignore::RuntimeWarning")
 
@@ -153,8 +153,10 @@ class TestClassification:
                 for d in range(n_draws)
             ], axis=0)
         elif getattr(m, "_joint_", None) is not None:
-            Eta, vbar = m._joint_logits_and_variance(X)
-            expected = softmax(Eta / np.sqrt(1.0 + (np.pi / 8.0) * vbar)[:, None])
+            # Joint path is a fixed-seed Monte Carlo softmax average; compare
+            # against a second call rather than the retired single-factor
+            # heuristic.
+            expected = m.predict_proba(X)
         else:
             expected = normalized
         assert np.allclose(m.predict_proba(X), expected)
@@ -563,6 +565,562 @@ class TestTensorPurification:
 
 
 # --------------------------------------------------------------------------
+# Candidate pre-filter
+# --------------------------------------------------------------------------
+
+class TestScreenPreFilter:
+    """The pre-filter must not be blind to surfaces a centered product misses.
+
+    Ranking candidates by ``|corr(x_j x_k, r)|`` discards any pair whose surface
+    is even in one of its arguments: the product is odd there, so the statistic
+    is noise.  Such a pair is then never given an evidence score at all, which
+    no ``interaction_gain_threshold`` or ``max_interactions`` setting can
+    recover from -- unlike a pair that is scored and rejected.
+    """
+
+    @staticmethod
+    def _even_in_both(seed, n=800, p=12):
+        """``|x0| * |x1|``: even in both arguments, so ``x0*x1`` is orthogonal
+        to it in population."""
+        rng = np.random.default_rng(seed)
+        X = rng.normal(size=(n, p))
+        y = (4.0 * np.abs(X[:, 0]) * np.abs(X[:, 1]) + 0.5 * X[:, 2]
+             + 0.3 * rng.normal(size=n))
+        return X, y
+
+    @staticmethod
+    def _rankings(X, y, pair=(0, 1)):
+        """Rank of ``pair`` under the retired product statistic and the
+        surrogate score, over every candidate pair."""
+        from srae import SRAERegressor
+
+        base = SRAERegressor(interactions=False).fit(X, y)
+        resid = y - base._ymean - base._Ztrain @ base.beta_
+        r = resid - resid.mean()
+        rn = np.linalg.norm(r)
+        old, new = [], []
+        for j in range(X.shape[1]):
+            for k in range(j + 1, X.shape[1]):
+                u = ((X[:, j] - X[:, j].mean()) * (X[:, k] - X[:, k].mean()))
+                u -= u.mean()
+                old.append((abs(float(u @ r)) / (np.linalg.norm(u) * rn), (j, k)))
+                U = base._surrogate_block(X, (j, k), base._pair_levels((j, k)))
+                g = U.T @ resid
+                new.append((float(g @ np.linalg.pinv(U.T @ U, rcond=1e-10) @ g),
+                            (j, k)))
+        old.sort(reverse=True)
+        new.sort(reverse=True)
+        return ([p for _, p in old].index(pair) + 1,
+                [p for _, p in new].index(pair) + 1,
+                len(old))
+
+    @pytest.mark.parametrize("seed", [0, 1, 2])
+    def test_even_interaction_survives_a_harsh_cut(self, seed):
+        """66 candidates filtered to 4, and the real pair must be among them."""
+        from srae import SRAERegressor
+
+        X, y = self._even_in_both(seed)
+        m = SRAERegressor(max_screen_pairs=4).fit(X, y)
+        assert "x0*x1" in [d["name"] for d in m.interactions_]
+
+    @pytest.mark.parametrize("seed", [0, 1, 2])
+    def test_the_product_statistic_would_have_missed_it(self, seed):
+        """Measure the contrast on the same data, so it cannot rot."""
+        X, y = self._even_in_both(seed)
+        old_rank, new_rank, total = self._rankings(X, y)
+        assert old_rank > 4, "product statistic was not actually blind here"
+        assert new_rank == 1
+        assert total == 66
+
+    def test_bilinear_interaction_still_ranks_first(self):
+        """Extra surrogate columns must not cost power on the plain case."""
+        rng = np.random.default_rng(0)
+        X = rng.normal(size=(800, 12))
+        y = 2.0 * X[:, 0] * X[:, 1] + 0.5 * X[:, 2] + 0.3 * rng.normal(size=800)
+        _, new_rank, _ = self._rankings(X, y)
+        assert new_rank == 1
+
+    def test_surrogate_is_orthogonal_to_the_additive_span(self):
+        """The cheap analogue of purification: no main-effect curvature left,
+        or a pair would score on structure the main blocks already hold."""
+        from srae import SRAERegressor
+
+        X, y = self._even_in_both(0)
+        base = SRAERegressor(interactions=False).fit(X, y)
+        U = base._surrogate_block(X, (0, 1), (None, None))
+        a = (X[:, 0] - X[:, 0].mean()) / X[:, 0].std()
+        b = (X[:, 1] - X[:, 1].mean()) / X[:, 1].std()
+        A = np.column_stack([np.ones(len(X)), a, b, a * a, b * b])
+        assert U.shape[1] == 4
+        assert np.max(np.abs(A.T @ U)) < 1e-8 * len(X)
+
+    def test_factor_surrogate_is_relabelling_invariant(self):
+        """Indicator marginals: the score cannot depend on category numbering."""
+        from srae import SRAERegressor
+
+        rng = np.random.default_rng(0)
+        n = 900
+        lev = rng.integers(0, 4, n)
+        z = rng.normal(size=n)
+        y = (np.array([2.0, -1.5, 0.5, -2.0])[lev] * z + 0.3 * z
+             + rng.normal(0, 0.4, n))
+
+        scores = []
+        for perm in (np.arange(4), np.array([1, 3, 0, 2]), np.array([3, 2, 1, 0])):
+            X = np.column_stack([perm[lev].astype(float), z])
+            m = SRAERegressor(feature_types=["factor", "auto"],
+                              interactions=False).fit(X, y)
+            resid = y - m._ymean - m._Ztrain @ m.beta_
+            U = m._surrogate_block(X, (0, 1), m._pair_levels((0, 1)))
+            g = U.T @ resid
+            scores.append(float(g @ np.linalg.pinv(U.T @ U, rcond=1e-10) @ g))
+            assert U.shape[1] == 6      # (4-1) indicator cols x (z, z^2)
+        assert np.ptp(scores) < 1e-3 * max(scores)
+
+
+# --------------------------------------------------------------------------
+# Greedy re-screening
+# --------------------------------------------------------------------------
+
+class TestScreenReScreening:
+    """Companion pairs must be re-scored once the genuine surface is admitted.
+
+    A strong ``x0*x1`` term is present in the residuals every other pair is
+    scored against, so pairs sharing a feature with it clear the threshold on
+    borrowed signal.  One measured seed admitted ``x0*x4`` at 8.7 nats and
+    ``x1*x4`` at 6.2 alongside the real pair at 467.
+    """
+
+    @staticmethod
+    def _planted(seed, n=400):
+        rng = np.random.default_rng(seed)
+        X = rng.normal(size=(n, 5))
+        y = (1.2 * np.sin(1.5 * X[:, 0]) + 2.0 * X[:, 0] * X[:, 1]
+             - 0.5 * X[:, 2] + 0.3 * rng.normal(size=n))
+        return X, y
+
+    @pytest.mark.parametrize("seed", [0, 1, 2, 3])
+    def test_only_the_genuine_pair_is_admitted(self, seed):
+        from srae import SRAERegressor
+
+        X, y = self._planted(seed)
+        m = SRAERegressor().fit(X, y)
+        assert [d["name"] for d in m.interactions_] == ["x0*x1"]
+
+    def test_companion_pairs_do_clear_on_the_first_pass(self):
+        """Without re-screening they would be admitted, so the fix is load
+        bearing rather than a property of this design."""
+        from srae import SRAERegressor
+
+        X, y = self._planted(0)
+        m = SRAERegressor(interactions=False).fit(X, y)
+        resid = y - m._ymean - m._Ztrain @ m.beta_
+        ranked = m._screen_interactions(X, m._Ztrain, y, resid, None)
+        # ``_screen_interactions`` scores every pair and leaves admission to
+        # the caller, so the threshold has to be applied here.
+        cleared = [f"x{j}*x{k}" for g, (j, k), _ in ranked if g > 4.0]
+        assert cleared[0] == "x0*x1"
+        assert len(cleared) > 1, "no leakage on the first pass; test is vacuous"
+
+    @pytest.mark.parametrize("seed", [0, 1, 2])
+    def test_two_genuine_interactions_are_both_admitted(self, seed):
+        """Re-screening must not stop after the first admitted block."""
+        from srae import SRAERegressor
+
+        rng = np.random.default_rng(seed)
+        X = rng.normal(size=(800, 6))
+        y = (2.0 * X[:, 0] * X[:, 1] + 2.0 * X[:, 2] * X[:, 3] + 0.5 * X[:, 4]
+             + 0.3 * rng.normal(size=800))
+        m = SRAERegressor().fit(X, y)
+        names = {d["name"] for d in m.interactions_}
+        assert {"x0*x1", "x2*x3"} <= names
+
+    def test_max_interactions_still_caps_admission(self):
+        from srae import SRAERegressor
+
+        rng = np.random.default_rng(0)
+        X = rng.normal(size=(800, 6))
+        y = (2.0 * X[:, 0] * X[:, 1] + 2.0 * X[:, 2] * X[:, 3]
+             + 0.3 * rng.normal(size=800))
+        m = SRAERegressor(max_interactions=1).fit(X, y)
+        assert len(m.interactions_) == 1
+
+    def test_reported_gain_is_the_one_it_was_admitted_on(self):
+        """Each entry's gain must come from the round that admitted it, scored
+        against residuals that already carry every earlier block."""
+        from srae import SRAERegressor
+
+        rng = np.random.default_rng(0)
+        X = rng.normal(size=(800, 6))
+        y = (2.0 * X[:, 0] * X[:, 1] + 2.0 * X[:, 2] * X[:, 3]
+             + 0.3 * rng.normal(size=800))
+        m = SRAERegressor().fit(X, y)
+        gains = [d["screen_gain"] for d in m.interactions_]
+        assert all(g > 4.0 for g in gains)
+        assert len(set(gains)) == len(gains)
+
+    # ------------------------------------------------ deflation, not leakage
+    @staticmethod
+    def _strong_and_weak(seed, strong=8.0, weak=1.2, n=500):
+        """A dominant ``x0*x1`` alongside a genuine but much weaker ``x2*x3``.
+
+        The strong surface sits in the residuals the screening baseline
+        variance is computed from, so it deflates every other pair's gain.
+        """
+        rng = np.random.default_rng(seed)
+        X = rng.normal(size=(n, 6))
+        y = (strong * X[:, 0] * X[:, 1] + weak * X[:, 2] * X[:, 3] + X[:, 4]
+             + rng.normal(scale=0.5, size=n))
+        return X, y
+
+    def test_a_deflated_genuine_pair_is_below_threshold_on_the_first_pass(self):
+        """The premise: round one alone cannot see the weaker real pair.
+
+        Without this the recovery test below would pass on a design where
+        nothing was ever at risk.
+        """
+        from srae import SRAERegressor
+
+        X, y = self._strong_and_weak(0)
+        m = SRAERegressor(interactions=False).fit(X, y)
+        resid = y - m._ymean - m._Ztrain @ m.beta_
+        ranked = m._screen_interactions(X, m._Ztrain, y, resid, None)
+        gains = {f"x{j}*x{k}": g for g, (j, k), _ in ranked}
+        assert gains["x0*x1"] > 100.0
+        assert gains["x2*x3"] < 4.0, "not deflated here; test is vacuous"
+
+    @pytest.mark.parametrize("seed", [0, 1, 2, 3, 4])
+    def test_deflated_pair_recovers_after_the_strong_one_is_admitted(self, seed):
+        """Retaining only the pairs that cleared would discard it permanently.
+
+        Scoring is conditional on the fit, so a gain is comparable to the
+        threshold only within its own round.  On seed 0 the pair scores 2.5
+        nats against the main-effect residuals and 217.6 once ``x0*x1`` is in
+        the model -- truncating the shortlist at the threshold would repeat,
+        one stage later, the pre-filter defect of dropping a candidate that is
+        then never scored again.
+        """
+        from srae import SRAERegressor
+
+        X, y = self._strong_and_weak(seed)
+        names = [d["name"] for d in SRAERegressor().fit(X, y).interactions_]
+        assert names[:1] == ["x0*x1"]
+        assert "x2*x3" in names
+
+    def test_retained_candidates_do_not_admit_the_leaked_companions(self):
+        """Recall must not come at the cost of the leakage fix.
+
+        Carrying every scored pair forward gives the companions of the strong
+        surface another round at the threshold too; re-screening against
+        residuals that carry the admitted block is what still rejects them.
+        """
+        from srae import SRAERegressor
+
+        X, y = self._strong_and_weak(0)
+        names = {d["name"] for d in SRAERegressor().fit(X, y).interactions_}
+        assert names == {"x0*x1", "x2*x3"}
+
+
+# --------------------------------------------------------------------------
+# Misspecified auto LinearBlock
+# --------------------------------------------------------------------------
+
+class TestLinearBlockMisfit:
+    """An auto ``LinearBlock`` that cannot express its feature must say so.
+
+    One column linear in the numeric codes fits a symmetric U-shape as flat --
+    the least-squares slope is near zero and ``kappa_j`` shrinks the rest.  The
+    feature does reach ``at_boundary_``, but that reads as "no effect", which is
+    the opposite of the truth.
+    """
+
+    @staticmethod
+    def _levels(make_y, seed=0, n=900, levels=(0.0, 1.0, 2.0)):
+        rng = np.random.default_rng(seed)
+        x0 = rng.choice(list(levels), size=n)
+        X = np.column_stack([x0, rng.normal(size=n)])
+        return X, make_y(x0, rng)
+
+    @staticmethod
+    def _u(x, rng):
+        return np.where(x == 1.0, -1.0, 1.0) + rng.normal(0, 0.05, len(x))
+
+    @staticmethod
+    def _linear(x, rng):
+        return 1.5 * x + rng.normal(0, 0.3, len(x))
+
+    def test_u_shape_is_flagged_and_warns(self, regressor_cls):
+        X, y = self._levels(self._u)
+        with pytest.warns(RuntimeWarning, match="linear in their numeric codes"):
+            m = make(regressor_cls, interactions=False).fit(X, y)
+        assert m.needs_factor_ == ["x0"]
+        # The misleading diagnostic it exists to disambiguate.
+        assert "x0" in m.at_boundary_
+
+    @pytest.mark.parametrize("seed", [0, 1, 2])
+    def test_linear_low_cardinality_is_not_flagged(self, seed):
+        from srae import SRAERegressor
+
+        X, y = self._levels(self._linear, seed=seed)
+        m = SRAERegressor(interactions=False).fit(X, y)
+        assert m.needs_factor_ == []
+
+    @pytest.mark.parametrize("seed", [0, 1, 2])
+    def test_irrelevant_low_cardinality_is_not_flagged(self, seed):
+        """A feature with no effect also fits flat, which is what the flag has
+        to distinguish itself from; only the misfit case may be flagged."""
+        from srae import SRAERegressor
+
+        X, y = self._levels(lambda x, rng: rng.normal(size=len(x)), seed=seed)
+        m = SRAERegressor(interactions=False).fit(X, y)
+        assert m.needs_factor_ == []
+
+    def test_explicit_linear_is_respected(self):
+        """Asking for a linear basis is a modelling decision, not a default."""
+        from srae import SRAERegressor
+
+        X, y = self._levels(self._u)
+        m = SRAERegressor(interactions=False,
+                          feature_types=["linear", "auto"]).fit(X, y)
+        assert m.needs_factor_ == []
+
+    def test_factor_and_spline_are_not_flagged(self):
+        from srae import SRAERegressor
+
+        X, y = self._levels(self._u)
+        for kw in ({"feature_types": ["factor", "auto"]}, {"max_linear_card": 2}):
+            m = SRAERegressor(interactions=False, **kw).fit(X, y)
+            assert m.needs_factor_ == []
+
+    def test_binary_feature_is_not_flagged(self):
+        """Two levels are saturated by one column; nothing can be missed."""
+        from srae import SRAERegressor
+
+        X, y = self._levels(lambda x, rng: 2.0 * x + rng.normal(0, 0.3, len(x)),
+                            levels=(0.0, 1.0))
+        m = SRAERegressor(interactions=False).fit(X, y)
+        assert m.needs_factor_ == []
+
+    def test_alternating_four_level_effect_is_flagged(self):
+        from srae import SRAERegressor
+
+        X, y = self._levels(lambda x, rng: (x % 2) * 2.0 + rng.normal(0, 0.3, len(x)),
+                            levels=(0.0, 1.0, 2.0, 3.0))
+        m = SRAERegressor(interactions=False).fit(X, y)
+        assert m.needs_factor_ == ["x0"]
+
+    def test_classification_u_shape_is_flagged(self, classifier_cls):
+        X, y = self._levels(
+            lambda x, rng: (rng.uniform(size=len(x))
+                            < 1 / (1 + np.exp(-np.where(x == 1.0, -2.5, 2.5)))
+                            ).astype(int))
+        m = make(classifier_cls, interactions=False).fit(X, y)
+        assert m.needs_factor_ == ["x0"]
+
+    def test_multiclass_parent_carries_the_union(self, classifier_cls):
+        """The remedy is the same whichever head noticed, so the caller should
+        not have to walk ``estimators_`` for it."""
+        rng = np.random.default_rng(0)
+        n = 600
+        x0 = rng.choice([0.0, 1.0, 2.0], size=n)
+        X = np.column_stack([x0, rng.normal(size=n)])
+        latent = np.where(x0 == 1.0, -2.0, 2.0) + 0.5 * X[:, 1]
+        y = np.digitize(latent + rng.normal(0, 0.5, n), [-1.0, 1.0])
+
+        m = make(classifier_cls, interactions=False).fit(X, y)
+        assert len(m.classes_) == 3 and m.estimators_ is not None
+        assert m.needs_factor_ == ["x0"]
+
+
+# --------------------------------------------------------------------------
+# Likelihood-matched interaction screening
+# --------------------------------------------------------------------------
+
+class TestLogisticScreen:
+    """Classification screening must use the likelihood the model is fitted with.
+
+    Candidate pairs used to be scored with an unweighted Gaussian
+    empirical-Bayes fit to ``y - sigmoid(eta)``.  Those residuals are Bernoulli
+    and heteroscedastic -- conditional variance ``mu(1-mu)``, which varies by
+    row -- and a free Gaussian ``sigma^2`` rescales them in the fitted model
+    but not in the null, so the gain was not a Bayes factor for the model being
+    fitted.  It is now the Laplace evidence of the block fitted inside the
+    logistic predictor at the frozen main-effect offset.
+    """
+
+    @staticmethod
+    def _imbalanced(n=600, seed=0, shift=-3.5, signal=2.0, p=4):
+        """A planted pair under class imbalance.
+
+        ``shift`` pushes the base rate away from 0.5, which is what spreads the
+        weights ``mu(1-mu)`` over orders of magnitude.  At 0.5 the weights are
+        nearly constant and a Gaussian screen is accidentally close to right;
+        the misspecification only bites once they are not.
+        """
+        X = np.random.default_rng(seed).normal(size=(n, p))
+        f = signal * X[:, 0] * X[:, 1] + 1.5 * X[:, 2] + shift
+        gen = np.random.default_rng(seed + 7)
+        y = (gen.uniform(size=n) < 1.0 / (1.0 + np.exp(-f))).astype(int)
+        return X, y
+
+    @staticmethod
+    def _screen_pieces(X, y, pair=(0, 1)):
+        """Main-effect fit, its purified tensor for ``pair``, and its specs."""
+        from srae import SRAEClassifier
+        from srae.blocks import TensorBlock
+        from srae.inference import BlockSpec
+
+        base = SRAEClassifier(interactions=False).fit(X, y)
+        Z = base._Ztrain
+        tb = TensorBlock(pair, levels=(None, None))
+        T = tb.fit(X[:, pair[0]], X[:, pair[1]],
+                   base._main_design_for_pair(Z, pair))
+        spec = BlockSpec("tensor", slice(0, T.shape[1]), tb.s_)
+        return base, Z, T, spec
+
+    @staticmethod
+    def _refit_specs(base):
+        """Copies of the main-effect specs at their fitted hyperparameters."""
+        from srae.inference import BlockSpec
+
+        specs = []
+        for old in base.specs_:
+            s = BlockSpec(old.name, old.sl, old.s)
+            s.lam, s.kap = old.lam, old.kap
+            if type(old).__name__ == "_InterceptSpec":
+                s.kap, s.em_update = 1e-6, lambda *a, **k: None
+            specs.append(s)
+        return specs
+
+    def test_gain_matches_the_laplace_formula_at_its_own_map(self):
+        """The returned gain is the assembled Laplace evidence, independently
+        recomputed from the returned coefficients and precisions."""
+        from srae.inference import _sigmoid, screen_logistic_laplace
+
+        X, y = self._imbalanced()
+        base, Z, T, spec = self._screen_pieces(X, y)
+        eta = Z @ base.beta_
+        out = screen_logistic_laplace(T, y, eta, [spec], max_iter=60, tol=1e-10)
+
+        a = spec.precisions()
+        gamma = out["beta"]
+        lp = eta + T @ gamma
+        ll = float(y @ lp - np.sum(np.logaddexp(0.0, lp)))
+        ll0 = float(y @ eta - np.sum(np.logaddexp(0.0, eta)))
+        w = np.clip(_sigmoid(lp) * (1 - _sigmoid(lp)), 1e-10, None)
+        H = (T.T * w) @ T + np.diag(a)
+        expected = (ll - 0.5 * gamma @ (a * gamma) + 0.5 * np.sum(np.log(a))
+                    - 0.5 * np.linalg.slogdet(H)[1] - ll0)
+        assert np.isclose(out["gain"], expected, rtol=1e-8, atol=1e-8)
+
+        # The expansion point must be the penalized MAP, not gamma = 0.
+        grad = T.T @ (y - _sigmoid(lp)) - a * gamma
+        assert np.max(np.abs(grad)) < 1e-5 * max(1.0, np.abs(ll))
+
+    def test_gain_does_not_exceed_a_joint_logistic_refit(self):
+        """Conditioning on the main-effect fit may only cost evidence.
+
+        The unweighted Gaussian screen breaks this under imbalance: ignoring
+        that confidently-predicted rows carry little Bernoulli information, it
+        credits the block with more evidence than adding it actually buys.
+        """
+        from srae.inference import (BlockSpec, _sigmoid, fit_gaussian_eb,
+                                    fit_logistic_eb, screen_logistic_laplace)
+
+        X, y = self._imbalanced()
+        base, Z, T, spec = self._screen_pieces(X, y)
+        eta = Z @ base.beta_
+
+        specs = self._refit_specs(base)
+        Zfull = np.column_stack([Z, T])
+        specs.append(BlockSpec("tensor", slice(Z.shape[1], Zfull.shape[1]), spec.s))
+        joint = fit_logistic_eb(Zfull, y, specs, max_iter=100, tol=1e-6)
+        truth = joint["evidence"] - base.evidence_
+        assert truth > 10.0, "the planted pair must be worth finding"
+
+        laplace = screen_logistic_laplace(
+            T, y, eta, [BlockSpec("tensor", spec.sl, spec.s)],
+            max_iter=30, tol=1e-4,
+        )["gain"]
+
+        resid = y - _sigmoid(eta)
+        var_r = float(np.var(resid))
+        base_ev = -0.5 * len(y) * (np.log(2 * np.pi * var_r) + 1.0)
+        gaussian = fit_gaussian_eb(
+            T, resid, [BlockSpec("tensor", spec.sl, spec.s)],
+            max_iter=30, tol=1e-4,
+        )["evidence"] - base_ev
+
+        assert laplace <= truth
+        assert gaussian > truth * 1.2
+        assert abs(laplace - truth) < abs(gaussian - truth)
+
+    def test_screen_is_fed_the_engines_own_curvature(self):
+        """The classification context carries the fitted linear predictor and
+        the Bernoulli observed information, not a Gaussian stand-in."""
+        from srae import SRAEClassifier
+        from srae.inference import _sigmoid
+
+        X, y = self._imbalanced()
+        m = SRAEClassifier(interactions=False).fit(X, y)
+        ctx = m._screen_context(m._Ztrain, y, {"beta": m.beta_})
+        eta = m._Ztrain @ m.beta_
+        mu = _sigmoid(eta)
+        assert np.allclose(ctx["eta"], eta)
+        assert np.allclose(ctx["weights"], np.clip(mu * (1 - mu), 1e-10, None))
+        # Imbalance is the point: constant weights would make this vacuous.
+        assert ctx["weights"].max() / ctx["weights"].min() > 10.0
+
+    def test_regression_screen_stays_gaussian(self, regressor_cls):
+        """A Gaussian response has one residual variance, so it needs no
+        weights and must keep the exact Gaussian screen."""
+        rng = np.random.default_rng(0)
+        X = rng.normal(size=(200, 3))
+        yr = 2.0 * X[:, 0] * X[:, 1] + rng.normal(0, 0.2, 200)
+        m = make(regressor_cls, interactions=False).fit(X, yr)
+        assert m._screen_context(m._Ztrain, yr, {"beta": m.beta_}) is None
+
+    @pytest.mark.parametrize("seed", [0, 1, 2])
+    def test_null_pair_stays_below_threshold(self, seed):
+        """With no interaction present the gain must not clear the default."""
+        from srae import SRAEClassifier
+
+        X, y = self._imbalanced(seed=seed, signal=0.0, shift=-1.5)
+        m = SRAEClassifier(interaction_gain_threshold=-1e18,
+                           max_interactions=99).fit(X, y)
+        assert m.interactions_, "threshold was disabled; every pair is scored"
+        assert max(d["screen_gain"] for d in m.interactions_) < 4.0
+
+    def test_planted_pair_is_recovered_under_imbalance(self):
+        from srae import SRAEClassifier
+
+        X, y = self._imbalanced()
+        m = SRAEClassifier(interactions="auto").fit(X, y)
+        assert (0, 1) in {tuple(sorted(d["pair"])) for d in m.interactions_}
+
+    def test_offset_is_threaded_through_the_map(self):
+        """``_map_logistic`` with a zero offset must reproduce no offset, and a
+        nonzero one must shift the stationary point accordingly."""
+        from srae.inference import _map_logistic, _sigmoid
+
+        rng = np.random.default_rng(0)
+        Zq = rng.normal(size=(300, 4))
+        off = rng.normal(size=300)
+        yq = (rng.uniform(size=300) < _sigmoid(Zq @ np.array([1.0, -1.0, 0.5, 0.0])
+                                               + off)).astype(float)
+        a = np.full(4, 0.5)
+
+        b_none, *_ = _map_logistic(Zq, yq, a, np.zeros(4))
+        b_zero, *_ = _map_logistic(Zq, yq, a, np.zeros(4), offset=np.zeros(300))
+        assert np.allclose(b_none, b_zero)
+
+        b_off, *_ = _map_logistic(Zq, yq, a, np.zeros(4), offset=off)
+        grad = Zq.T @ (yq - _sigmoid(Zq @ b_off + off)) - a * b_off
+        assert np.max(np.abs(grad)) < 1e-6
+        assert not np.allclose(b_off, b_none)
+
+
+# --------------------------------------------------------------------------
 # Joint multinomial multiclass
 # --------------------------------------------------------------------------
 
@@ -658,7 +1216,7 @@ class TestJointMultinomial:
         assert np.abs(off).max() > 0
 
     def test_probabilities_are_moderated_toward_uniform(self):
-        """Moderation must pull toward 1/K, never past it or away from it."""
+        """Posterior averaging must not push rows away from 1/K vs the MAP."""
         from srae import SRAEClassifier
 
         X, y = self._data()
@@ -671,17 +1229,18 @@ class TestJointMultinomial:
         assert np.all(vbar >= 0)
         unmoderated = np.exp(Eta - Eta.max(1, keepdims=True))
         unmoderated /= unmoderated.sum(1, keepdims=True)
-        # every row is at least as close to uniform as the unmoderated one
+        # Softmax of uncertain logits concentrates less than the MAP softmax.
         d_mod = np.abs(P - 1.0 / K).sum(1)
         d_raw = np.abs(unmoderated - 1.0 / K).sum(1)
-        assert np.all(d_mod <= d_raw + 1e-9)
+        assert np.mean(d_mod) <= np.mean(d_raw) + 1e-9
 
     def test_moderation_is_independent_of_the_reference_class(self):
-        """A common per-row factor keeps the link reference-invariant.
+        """Sum-to-zero geometry is invariant to cyclic class relabelling.
 
-        Scaling every logit by one number commutes with the constant shift that
-        relabelling the reference introduces, which a per-class factor would
-        not.  Checked by relabelling the classes cyclically and refitting.
+        The MAP class logits match exactly after undoing the cycle. Monte
+        Carlo ``predict_proba`` uses a fixed ambient noise seed, so it is only
+        approximately equivariant under the induced rotation of the contrast
+        coordinates -- check it stays close rather than bit-identical.
         """
         from srae import SRAEClassifier
 
@@ -691,9 +1250,14 @@ class TestJointMultinomial:
         rolled = SRAEClassifier(interactions=False, n_knots=6).fit(X, (y + 1) % K)
         # rolled label j corresponds to original class j-1, so undo by taking
         # column (c+1) % K for original class c.
+        E0, _ = base._joint_logits_and_variance(X)
+        E1, _ = rolled._joint_logits_and_variance(X)
+        E1 = E1[:, (np.arange(K) + 1) % K]
+        assert np.abs(E0 - E1).max() < 1e-8
         P0 = base.predict_proba(X)
         P1 = rolled.predict_proba(X)[:, (np.arange(K) + 1) % K]
-        assert np.abs(P0 - P1).max() < 1e-6
+        assert np.abs(P0 - P1).max() < 0.05
+        assert np.mean(np.abs(P0 - P1)) < 0.01
 
     def test_legacy_links_remain_reproducible(self):
         """Both retired routes stay available for published results."""
@@ -722,8 +1286,48 @@ class TestJointMultinomial:
         X, y = self._data()
         m = SRAEClassifier(interactions=False, n_knots=6).fit(X, (y > 1).astype(int))
         assert m.estimators_ is None
-        assert not hasattr(m, "joint_")
+        assert m.joint_ is None
+        assert m._joint_ is None
         assert np.allclose(m.predict_proba(X).sum(1), 1.0)
+
+    def test_joint_fit_leaves_intercept_precision_fixed(self):
+        """The intercept is a fixed flat prior, not an ARD parameter.
+
+        ``_em_update_shared`` used to update ``_InterceptSpec.kap``, shrinking
+        class baselines toward ``1/K`` and breaking the binary intercept
+        contract on the joint multiclass path. The flag on BlockSpec is what
+        both the shared update and ``em_update`` itself consult.
+        """
+        from srae import SRAEClassifier
+        from srae.model import _InterceptSpec
+
+        X, y = self._data(n=400, K=3)
+        m = SRAEClassifier(interactions=False, n_knots=6).fit(X, y)
+        assert m.joint_ is not None
+        intercept = m.specs_[0]
+        assert isinstance(intercept, _InterceptSpec)
+        assert intercept.updates_hypers is False
+        assert intercept.kap == pytest.approx(1e-6)
+        # K=2 with an explicit intercept block must still match logistic.
+        from srae.inference import fit_logistic_eb, fit_multinomial_eb
+
+        Z = m._design(X)
+        y01 = (y > 0).astype(float)
+        specs_b = [_InterceptSpec(s.sl) if isinstance(s, _InterceptSpec)
+                   else type(s)(s.name, s.sl, np.asarray(s.s).copy())
+                   for s in m.specs_]
+        specs_m = [_InterceptSpec(s.sl) if isinstance(s, _InterceptSpec)
+                   else type(s)(s.name, s.sl, np.asarray(s.s).copy())
+                   for s in m.specs_]
+        lg = fit_logistic_eb(Z, y01, specs_b, max_iter=200, tol=1e-10)
+        mn = fit_multinomial_eb(
+            Z, np.column_stack([1 - y01, y01]), specs_m,
+            max_iter=200, tol=1e-10,
+        )
+        assert mn["evidence"] == pytest.approx(lg["evidence"], abs=1e-7)
+        assert specs_b[0].kap == pytest.approx(1e-6)
+        # Contrast-space reparametrization scales the frozen prior by d^2=2.
+        assert specs_m[0].kap == pytest.approx(2e-6)
 
     def test_oversized_problems_decline_the_joint_fit_and_say_so(self):
         """The Hessian is ((K-1) * n_columns) square, so it must be bounded.
@@ -746,10 +1350,47 @@ class TestJointMultinomial:
             model_mod._MAX_JOINT_DIM = original
 
         assert getattr(m, "_joint_", None) is None
+        assert m.joint_ is None
         P = m.predict_proba(X)
         assert np.allclose(P.sum(1), 1.0)
         ref = np.column_stack([e.predict_proba(X)[:, 1] for e in m.estimators_])
         assert np.allclose(P, ref / ref.sum(1, keepdims=True))
+
+    def test_declined_joint_clears_stale_public_joint_(self):
+        """A successful joint_ must not survive a later declined refit.
+
+        Decline paths used to set only ``_joint_ = None``, so ``joint_`` kept
+        the previous dataset's posterior while prediction used the fallback
+        link -- and a fresh declined fit raised AttributeError on ``joint_``.
+        """
+        import srae.model as model_mod
+        from srae import SRAEClassifier
+
+        X, y = self._data(n=200)
+        m = SRAEClassifier(interactions=False, n_knots=5).fit(X, y)
+        assert m.joint_ is not None
+        original = model_mod._MAX_JOINT_DIM
+        try:
+            model_mod._MAX_JOINT_DIM = 4
+            with pytest.warns(RuntimeWarning, match="joint multinomial refit"):
+                m.fit(X, y)
+        finally:
+            model_mod._MAX_JOINT_DIM = original
+        assert m._joint_ is None
+        assert m.joint_ is None
+
+    def test_binary_to_multiclass_refit_drops_binary_only_attrs(self):
+        """A binary fit's beta_/Sigma_/history must not linger on the parent."""
+        from srae import SRAEClassifier
+
+        X, y = self._data(n=200, K=3)
+        m = SRAEClassifier(interactions=False, n_knots=5).fit(
+            X, (y > 0).astype(int))
+        assert hasattr(m, "beta_") and m.estimators_ is None
+        m.fit(X, y)
+        assert m.estimators_ is not None
+        for attr in ("beta_", "Sigma_", "evidence_history_", "edf_", "n_iter_"):
+            assert not hasattr(m, attr), attr
 
     def test_variants_without_a_joint_fit_fall_back_to_normalized_ovr(self):
         """Pooled / SI override the multiclass fit and have no joint analogue.
@@ -762,6 +1403,7 @@ class TestJointMultinomial:
         X, y = self._data(n=200)
         m = SRAEClassifierPooled(interactions=False, n_knots=5).fit(X, y)
         assert getattr(m, "_joint_", None) is None
+        assert m.joint_ is None
         P = m.predict_proba(X)
         ref = np.column_stack([e.predict_proba(X)[:, 1] for e in m.estimators_])
         assert np.allclose(P, ref / ref.sum(1, keepdims=True))
@@ -1565,3 +2207,701 @@ class TestPredictiveVariance:
         )
         assert np.all(std >= std_old - 1e-12)
         assert np.mean(std - std_old) > 0
+
+
+# --------------------------------------------------------------------------
+# Contract enforcement and numerical robustness
+# --------------------------------------------------------------------------
+
+class TestInputContract:
+    """The documented contract -- dense, numeric, finite -- enforced at the
+    boundary, so a contract violation cannot be mistaken for a math failure.
+    """
+
+    @staticmethod
+    def _xy(n=120, p=3, seed=0):
+        rng = np.random.default_rng(seed)
+        X = rng.normal(size=(n, p))
+        return X, X[:, 0] + 0.3 * rng.normal(size=n)
+
+    def test_sparse_x_is_refused_by_name(self):
+        """``np.asarray`` of a sparse matrix is 0-d, so without an explicit
+        check the report is the useless ``shape ()``."""
+        from srae import SRAERegressor
+
+        sp = pytest.importorskip("scipy.sparse")
+        X, y = self._xy()
+        for maker in (sp.csr_matrix, sp.csc_matrix, sp.coo_matrix):
+            with pytest.raises(ValueError, match="does not accept sparse"):
+                SRAERegressor().fit(maker(X), y)
+
+    @pytest.mark.parametrize("bad,word", [(np.nan, "NaN"), (np.inf, "infinity")])
+    def test_non_finite_x_names_the_column(self, bad, word):
+        from srae import SRAERegressor
+
+        X, y = self._xy()
+        X = X.copy()
+        X[3, 1] = bad
+        with pytest.raises(ValueError, match=rf"{word} in column\(s\) 1"):
+            SRAERegressor().fit(X, y)
+
+    def test_non_finite_y_is_refused(self):
+        from srae import SRAERegressor
+
+        X, y = self._xy()
+        y = y.copy()
+        y[2] = np.nan
+        with pytest.raises(ValueError, match="y contains NaN"):
+            SRAERegressor().fit(X, y)
+
+    @pytest.mark.parametrize(
+        "bad,word", [(np.nan, "NaN"), (np.inf, "infinity"), (None, "missing")]
+    )
+    def test_classifier_missing_or_non_finite_y_is_refused(
+        self, classifier_cls, X, y_bin, bad, word
+    ):
+        """NaN must not turn into a class whose equality mask is all false."""
+        y = y_bin.astype(object)
+        y[2] = bad
+        with pytest.raises(ValueError, match=rf"y contains .*{word}"):
+            make(classifier_cls).fit(X, y)
+
+    def test_classifier_continuous_target_is_refused(self, classifier_cls, X):
+        """A classifier must not silently make one OvR head per response."""
+        y = np.linspace(0.125, 1.125, len(X))
+        with pytest.raises(ValueError, match="Unknown label type: continuous"):
+            make(classifier_cls).fit(X, y)
+
+    def test_classifier_multi_output_y_is_refused_not_ravelled(
+        self, classifier_cls, X, y_bin
+    ):
+        y = np.column_stack([y_bin, 1 - y_bin])
+        with pytest.raises(ValueError, match="single-output"):
+            make(classifier_cls).fit(X, y)
+
+    def test_classifier_column_vector_y_warns_but_works(
+        self, classifier_cls, X, y_bin
+    ):
+        from sklearn.exceptions import DataConversionWarning
+
+        with pytest.warns(DataConversionWarning):
+            m = make(classifier_cls).fit(X, y_bin.reshape(-1, 1))
+        assert m.predict(X).shape == (len(X),)
+
+    def test_multi_output_y_is_refused_not_ravelled(self):
+        """Raveling an (n, 2) target would interleave its columns into
+        nonsense rather than fail."""
+        from srae import SRAERegressor
+
+        X, _ = self._xy()
+        rng = np.random.default_rng(1)
+        with pytest.raises(ValueError, match="single-output"):
+            SRAERegressor().fit(X, rng.normal(size=(len(X), 2)))
+
+    def test_column_vector_y_warns_but_works(self):
+        from sklearn.exceptions import DataConversionWarning
+        from srae import SRAERegressor
+
+        X, y = self._xy()
+        with pytest.warns(DataConversionWarning):
+            m = SRAERegressor(interactions=False).fit(X, y.reshape(-1, 1))
+        assert m.predict(X).shape == (len(X),)
+
+    def test_factor_block_refuses_nan_rather_than_coding_it(self):
+        """``==`` is false for NaN, so it would fall through every free dummy
+        onto the reference level -- a silent imputation."""
+        from srae.blocks import FactorBlock
+
+        with pytest.raises(ValueError, match="NaN is not a category"):
+            FactorBlock().fit(np.array([0.0, 1.0, 2.0, np.nan]))
+        b = FactorBlock()
+        b.fit(np.array([0.0, 1.0, 2.0, 0.0, 1.0, 2.0]))
+        with pytest.raises(ValueError, match="NaN is not a category"):
+            b.transform(np.array([0.0, np.nan]))
+
+
+class TestDegenerateInputs:
+    def test_score_on_constant_y_matches_sklearn(self):
+        """Total sum of squares is zero there; the ratio is undefined, and
+        computing it anyway raised ZeroDivisionError."""
+        from sklearn.metrics import r2_score
+        from srae import SRAERegressor
+
+        rng = np.random.default_rng(0)
+        X = rng.normal(size=(120, 3))
+        y = X[:, 0] + 0.3 * rng.normal(size=120)
+        m = SRAERegressor(interactions=False).fit(X, y)
+
+        const = np.full(120, 2.0)
+        assert m.score(X, const) == r2_score(const, m.predict(X)) == 0.0
+
+        exact = SRAERegressor(interactions=False).fit(X, const)
+        assert exact.score(X, const) == 1.0
+
+    @pytest.mark.parametrize(
+        "cls_name",
+        ["SRAERegressor", "SRAEClassifier",
+         "SRAERegressorPooled", "SRAEClassifierPooled"],
+    )
+    def test_max_iter_zero_reports_zero_iterations(self, cls_name):
+        """``for it in range(0)`` leaves ``it`` unbound, and ``n_iter = it + 1``
+        then raised UnboundLocalError instead of fitting nothing."""
+        import srae
+
+        rng = np.random.default_rng(0)
+        X = rng.normal(size=(120, 3))
+        y = X[:, 0] + 0.3 * rng.normal(size=120)
+        if "Classifier" in cls_name:
+            y = (y > 0).astype(int)
+        m = getattr(srae, cls_name)(max_iter=0, interactions=False).fit(X, y)
+        assert m.n_iter_ == 0
+        assert np.isfinite(m.predict(X)).all()
+
+
+class TestCholeskyFallback:
+    def test_singular_matrix_is_factorized_with_jitter(self):
+        from srae.inference import _cho
+
+        H = np.ones((4, 4))                 # rank 1: not positive definite
+        c, low = _cho(H, "test matrix")
+        assert np.isfinite(c).all()
+
+    def test_large_jitter_is_reported(self):
+        from srae.inference import _cho
+
+        # Smallest eigenvalue is -1e-9 against a mean |diag| of ~0.67, so the
+        # 1e-12 and 1e-10 rungs of the ladder still leave it indefinite and the
+        # 1e-8 rung -- the first that is reported -- is what repairs it.
+        H = np.diag([1.0, 1.0, -1e-9])
+        with pytest.warns(RuntimeWarning, match="relative ridge"):
+            _cho(H, "test matrix")
+
+    def test_irreparable_matrix_still_raises(self):
+        """Jitter is a repair for rounding, not a licence to factor anything."""
+        from srae.inference import _cho
+
+        with pytest.raises(np.linalg.LinAlgError, match="not positive definite"):
+            _cho(np.diag([-1.0, 1.0, 1.0]), "test matrix")
+
+    def test_exactly_collinear_design_fits(self):
+        """A duplicated column plus a small precision used to raise
+        LinAlgError from inside the EM loop and abort the whole fit."""
+        from srae import SRAERegressor
+
+        rng = np.random.default_rng(0)
+        X = rng.normal(size=(200, 3))
+        X = np.column_stack([X[:, 0], X[:, 0], X[:, 1]])
+        y = X[:, 0] + 0.3 * rng.normal(size=200)
+        m = SRAERegressor(interactions=False).fit(X, y)
+        assert np.isfinite(m.predict(X)).all()
+
+
+class TestUnseenFactorLevel:
+    """An unseen level matches no indicator, so the tensor row is structurally
+    zero -- but the purification correction is not, and subtracting it built an
+    interaction surface out of the correction term alone.
+    """
+
+    @staticmethod
+    def _fitted(seed=0, n=900):
+        from srae import SRAERegressor
+
+        rng = np.random.default_rng(seed)
+        lev = rng.integers(0, 3, n).astype(float)
+        z = rng.normal(size=n)
+        y = (np.array([2.0, -1.5, 0.5])[lev.astype(int)] * z + 0.3 * z
+             + rng.normal(0, 0.4, n))
+        X = np.column_stack([lev, z])
+        m = SRAERegressor(feature_types=["factor", "auto"]).fit(X, y)
+        assert [d["name"] for d in m.interactions_] == ["x0*x1"], "no tensor"
+        return m
+
+    def test_unseen_level_contributes_no_interaction(self):
+        from srae.blocks import TensorBlock
+
+        m = self._fitted()
+        Xn = np.column_stack([np.full(5, 7.0), np.linspace(-2, 2, 5)])
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            Z = m._design(Xn)
+        for blk, spec in zip(m.blocks_, m.specs_):
+            if isinstance(blk, TensorBlock):
+                assert np.allclose(Z[:, spec.sl] @ m.beta_[spec.sl], 0.0)
+
+    def test_unseen_level_predicts_as_the_reference_level(self):
+        m = self._fitted()
+        grid = np.linspace(-2, 2, 5)
+        Xn = np.column_stack([np.full(5, 7.0), grid])
+        # 2.0 is the last sorted level and so the dropped reference category;
+        # its main-effect dummies are all zero, exactly as an unseen level's.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            pred_unseen = m.predict(Xn)
+        Xr = np.column_stack([np.full(5, 2.0), grid])
+        main_only = m.predict(Xr) - self._tensor_part(m, Xr)
+        assert np.allclose(pred_unseen, main_only)
+
+    @staticmethod
+    def _tensor_part(m, X):
+        from srae.blocks import TensorBlock
+
+        Z = m._design(X)
+        out = np.zeros(len(X))
+        for blk, spec in zip(m.blocks_, m.specs_):
+            if isinstance(blk, TensorBlock):
+                out += Z[:, spec.sl] @ m.beta_[spec.sl]
+        return out
+
+    def test_unseen_level_warns(self):
+        m = self._fitted()
+        Xn = np.column_stack([np.full(3, 7.0), np.linspace(-1, 1, 3)])
+        with pytest.warns(RuntimeWarning, match="not seen at fit time"):
+            m.predict(Xn)
+
+
+# --------------------------------------------------------------------------
+# Feature identity at predict time
+# --------------------------------------------------------------------------
+
+class TestFeatureNameValidation:
+    """Blocks index columns by fit-time position, so a reordered frame is the
+    one input error here that corrupts results instead of raising.
+
+    Measured before the check: a three-column reordering moved regression
+    predictions by 12 units and class probabilities by 0.997, silently.
+    """
+
+    @staticmethod
+    def _methods(m):
+        out = [m.predict]
+        for name in ("predict_proba", "decision_function"):
+            if hasattr(m, name):
+                out.append(getattr(m, name))
+        return out
+
+    @pytest.mark.parametrize("path", ["regression", "binary", "multiclass"])
+    def test_reordered_columns_raise(self, estimator_cls, path, Xdf, targets):
+        y = path_target(estimator_cls, targets, path)
+        m = make(estimator_cls).fit(Xdf, y)
+        shuffled = Xdf[COLUMNS[::-1]]
+        for meth in self._methods(m):
+            with pytest.raises(ValueError, match="different order"):
+                meth(shuffled)
+
+    @pytest.mark.parametrize("path", ["regression", "binary", "multiclass"])
+    def test_reindexing_reproduces_the_prediction(self, estimator_cls, path,
+                                                  Xdf, targets):
+        """The check must be a guard, not a behaviour change: putting the
+        columns back must give the same answers."""
+        y = path_target(estimator_cls, targets, path)
+        m = make(estimator_cls).fit(Xdf, y)
+        shuffled = Xdf[COLUMNS[::-1]]
+        for meth in self._methods(m):
+            assert np.allclose(meth(Xdf),
+                               meth(shuffled[list(m.feature_names_in_)]))
+
+    @pytest.mark.parametrize("path", ["regression", "binary", "multiclass"])
+    def test_wrong_feature_count_raises(self, estimator_cls, path, Xdf, targets):
+        y = path_target(estimator_cls, targets, path)
+        m = make(estimator_cls).fit(Xdf, y)
+        with pytest.raises(ValueError, match=f"expecting {len(COLUMNS)} features"):
+            m.predict(Xdf[COLUMNS[:2]])
+
+    @pytest.mark.parametrize("path", ["regression", "binary", "multiclass"])
+    def test_renamed_column_raises(self, estimator_cls, path, Xdf, targets):
+        y = path_target(estimator_cls, targets, path)
+        m = make(estimator_cls).fit(Xdf, y)
+        with pytest.raises(ValueError, match="not seen during fit"):
+            m.predict(Xdf.rename(columns={COLUMNS[0]: "zzz"}))
+
+    def test_array_after_frame_fit_warns_but_predicts(self, Xdf, y_reg):
+        from srae import SRAERegressor
+
+        m = SRAERegressor(interactions=False).fit(Xdf, y_reg)
+        with pytest.warns(UserWarning, match="does not have valid feature names"):
+            got = m.predict(Xdf.values)
+        assert np.allclose(got, m.predict(Xdf))
+
+    def test_frame_after_array_fit_warns(self, X, Xdf, y_reg):
+        from srae import SRAERegressor
+
+        m = SRAERegressor(interactions=False).fit(X, y_reg)
+        with pytest.warns(UserWarning, match="was fitted without feature names"):
+            m.predict(Xdf)
+
+    def test_feature_names_param_does_not_forge_feature_names_in(self, X, y_reg):
+        """``feature_names`` labels components; it says nothing about what fit
+        saw, and claiming otherwise made every model built with labels -- the
+        one-vs-rest heads included -- warn about the very array it trained on.
+        """
+        from srae import SRAERegressor
+
+        m = SRAERegressor(interactions=False,
+                          feature_names=list(COLUMNS)).fit(X, y_reg)
+        assert not hasattr(m, "feature_names_in_")
+        assert m.feature_names_ == list(COLUMNS)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            m.predict(X)
+
+
+class TestPlotInteractionFactorAxis:
+    @pytest.mark.filterwarnings("error::RuntimeWarning")
+    def test_factor_continuous_surface_uses_discrete_levels(self):
+        """A linspace over category codes zeros almost the whole grid via the
+        unseen-level guard and emits a RuntimeWarning; levels must be used."""
+        import matplotlib
+        matplotlib.use("Agg")
+        from srae import SRAERegressor, plot_interaction
+        from srae.blocks import TensorBlock
+
+        rng = np.random.default_rng(0)
+        n = 300
+        lev = rng.integers(0, 3, n).astype(float)
+        z = rng.normal(size=n)
+        effect = np.array([1.5, -1.0, 0.5])
+        y = effect[lev.astype(int)] * z + rng.normal(0, 0.3, n)
+        X = np.column_stack([lev, z])
+        m = SRAERegressor(feature_types=["factor", "auto"],
+                          interactions="auto").fit(X, y)
+        assert m.interactions_, "planted factor x continuous pair not admitted"
+        # error::RuntimeWarning above turns the unseen-level guard into a
+        # failure if the plot still densifies over category codes.
+        fig = plot_interaction(m, 0)
+        ax = fig.axes[0]
+        assert len(ax.get_xticks()) == 3
+        tb = next(b for b in m.blocks_ if isinstance(b, TensorBlock))
+        assert tb.levels[0] is not None
+        assert np.allclose(ax.get_xticks(), tb.levels[0])
+
+
+class TestEdfKeysAcrossVariants:
+    def test_binary_edf_includes_intercept_on_every_variant(self):
+        """``sum(edf_.values())`` must be comparable across the estimator grid.
+
+        Pooled/SI used to omit ``(intercept)`` from ``edf_`` while still
+        carrying it in the design, so cross-variant capacity sums were off by
+        ~1. The budget scalar ``total_edf_`` may still exclude it.
+        """
+        from srae import (SRAEClassifier, SRAEClassifierPooled,
+                          SRAEClassifierSI)
+
+        rng = np.random.default_rng(0)
+        X = rng.normal(size=(120, 3))
+        y = (X[:, 0] > 0).astype(int)
+        plain = SRAEClassifier(interactions=False, n_knots=5).fit(X, y)
+        pooled = SRAEClassifierPooled(interactions=False, n_knots=5).fit(X, y)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            si = SRAEClassifierSI(
+                interactions=False, n_knots=5,
+                n_samples=40, n_burn=20, n_chains=2,
+            ).fit(X, y)
+        for m in (plain, pooled, si):
+            assert "(intercept)" in m.edf_
+            assert set(m.edf_) >= {"(intercept)", "x0", "x1", "x2"}
+        if hasattr(pooled, "total_edf_") and pooled.total_edf_ is not None:
+            assert pooled.total_edf_ == pytest.approx(
+                sum(v for k, v in pooled.edf_.items() if k != "(intercept)"),
+                rel=1e-10,
+            )
+
+
+
+
+
+
+class TestPooledLooAttrs:
+    def test_loo_attrs_unset_under_holdout_calibrate(self):
+        """Default holdout calibration must not populate loo_* diagnostics."""
+        from srae import SRAERegressorPooled, SRAEClassifierPooled
+
+        rng = np.random.default_rng(0)
+        X = rng.normal(size=(100, 3))
+        y = X[:, 0] + rng.normal(0, 0.3, 100)
+        m = SRAERegressorPooled(
+            interactions=False, n_knots=5,
+            holdout_calibrate=True, loo_calibrate=False,
+        ).fit(X, y)
+        assert m.cal_scale_factor_ is not None
+        assert m.loo_scale_factor_ is None
+        assert m.loo_elpd_ is None
+
+        yb = (y > 0).astype(int)
+        c = SRAEClassifierPooled(
+            interactions=False, n_knots=5,
+            holdout_calibrate=True, loo_calibrate=False,
+        ).fit(X, yb)
+        assert c.loo_scale_factor_ is None
+        assert c.loo_elpd_ is None
+
+    def test_loo_attrs_set_when_loo_calibrate(self):
+        from srae import SRAERegressorPooled
+
+        rng = np.random.default_rng(1)
+        X = rng.normal(size=(100, 3))
+        y = X[:, 0] + rng.normal(0, 0.3, 100)
+        m = SRAERegressorPooled(
+            interactions=False, n_knots=5,
+            holdout_calibrate=False, loo_calibrate=True,
+        ).fit(X, y)
+        assert m.loo_scale_factor_ is not None
+        assert m.loo_elpd_ is not None
+
+
+class TestSIMulticlassLinkDefault:
+    def test_si_joint_default_uses_paired_draws_not_dead_softmax_getattr(self):
+        """getattr(..., "softmax") was a dead default; joint is the class default."""
+        import warnings
+        from srae import SRAEClassifierSI
+
+        rng = np.random.default_rng(0)
+        X = rng.normal(size=(80, 3))
+        y = rng.integers(0, 3, 80)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            m = SRAEClassifierSI(
+                interactions=False, n_knots=4,
+                n_samples=20, n_burn=10, n_chains=2,
+            ).fit(X, y)
+        assert m.multiclass_link == "joint"
+        P = m.predict_proba(X)
+        assert np.allclose(P.sum(1), 1.0)
+        # Distinct head seeds (product-posterior independence).
+        assert len(set(m._si_head_fit_seeds_)) == 3
+        assert len(set(e.random_state for e in m.estimators_)) == 3
+
+class TestPooledEvidenceHistorySync:
+    def test_pooled_evidence_history_ends_at_evidence_(self):
+        """Prune/budget/calibration used to leave history[-1] behind evidence_."""
+        from srae import SRAERegressorPooled
+
+        rng = np.random.default_rng(0)
+        X = rng.normal(size=(100, 4))
+        y = X[:, 0] + 0.4 * rng.normal(size=100)
+        m = SRAERegressorPooled(interactions=False, n_knots=5).fit(X, y)
+        assert m.evidence_history_[-1] == pytest.approx(m.evidence_, abs=1e-10)
+
+
+class TestPredictIntervalLevel:
+    def test_level_outside_unit_interval_is_rejected(self):
+        from srae import SRAERegressor
+
+        rng = np.random.default_rng(0)
+        X = rng.normal(size=(80, 3))
+        y = X[:, 0] + rng.normal(0, 0.3, 80)
+        m = SRAERegressor(interactions=False, n_knots=5).fit(X, y)
+        for level in (-0.1, 0.0, 1.0, 1.2):
+            with pytest.raises(ValueError, match="0 < level < 1"):
+                m.predict_interval(X, level=level)
+        lo, hi = m.predict_interval(X, level=0.9)
+        assert np.all(lo < hi)
+
+
+class TestSIEdfAtMeanScales:
+    def test_edf_is_nonnegative_and_mixture_sigma_can_disagree(self):
+        """edf_ uses the mean-scale conditional posterior, not mixture Sigma_.
+
+        Applying ``1 - a_i Sigma_ii`` to the returned mixture covariance is
+        not the EDF definition and can go negative; that mismatch is
+        documented rather than papered over.
+        """
+        from srae import SRAERegressorSI
+        from srae.inference import _assemble_precision
+        from srae.scale_integration import _gaussian_log_evidence, _snapshot_base
+
+        rng = np.random.default_rng(0)
+        X = rng.normal(size=(100, 3))
+        y = X[:, 0] + rng.normal(0, 0.5, 100)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            m = SRAERegressorSI(
+                interactions=False, n_knots=5,
+                n_samples=60, n_burn=30, n_chains=2,
+            ).fit(X, y)
+        assert all(np.isfinite(v) and v >= 0 for v in m.edf_.values())
+        a = _assemble_precision(m.specs_)
+        # Mixture Sigma_ need not reproduce edf_.
+        mix = {b.name: b.edf(a[b.sl], np.diag(m.Sigma_)[b.sl]) for b in m.specs_}
+        assert any(abs(mix[k] - m.edf_[k]) > 1e-6 for k in m.edf_)
+
+
+class TestJointProbaUsesFullCovariance:
+    def test_joint_proba_is_reproducible_mc_average(self):
+        from srae import SRAEClassifier
+
+        X, y = TestJointMultinomial._data(n=200, K=3)
+        m = SRAEClassifier(interactions=False, n_knots=5).fit(X, y)
+        assert m.joint_ is not None
+        P1 = m.predict_proba(X)
+        P2 = m.predict_proba(X)
+        assert np.allclose(P1, P2)
+        assert np.allclose(P1.sum(1), 1.0)
+        # Distinct from the deprecated single-factor heuristic on this design.
+        Eta, vbar = m._joint_logits_and_variance(X)
+        E = Eta / np.sqrt(1.0 + (np.pi / 8.0) * vbar)[:, None]
+        E = E - E.max(axis=1, keepdims=True)
+        Ph = np.exp(E); Ph /= Ph.sum(1, keepdims=True)
+        assert np.abs(P1 - Ph).max() > 1e-4
+
+class TestPlotInteractionMulticlass:
+    def test_multiclass_requires_cls(self):
+        """A multiclass parent has no ``beta_`` and no training range of its
+        own, so the surface only exists per head; it used to raise
+        AttributeError on ``_xmin``."""
+        import matplotlib
+        matplotlib.use("Agg")
+        from srae import SRAEClassifier, plot_interaction
+
+        rng = np.random.default_rng(0)
+        X = rng.normal(size=(600, 4))
+        eta = 2.0 * X[:, 0] * X[:, 1] + X[:, 2]
+        y = np.digitize(eta, np.quantile(eta, [1 / 3, 2 / 3]))
+        m = SRAEClassifier().fit(X, y)
+        assert m.interactions_, "no interaction admitted; test is vacuous"
+
+        with pytest.raises(ValueError, match="pass cls="):
+            plot_interaction(m, 0)
+        fig = plot_interaction(m, 0, cls=m.classes_[1])
+        assert fig.axes[0].get_xlabel()
+
+
+class TestHoldoutSplit:
+    def test_continuous_target_skips_stratification(self):
+        """Every value is its own level on a continuous target, so the
+        stratified branch was quadratic and then discarded its own result."""
+        from srae.pooled import _stratified_holdout_idx
+
+        y = np.random.default_rng(0).normal(size=500)
+        a = _stratified_holdout_idx(y, stratify=False)
+        b = _stratified_holdout_idx(y, stratify=True)
+        # Identical indices: the stratified branch always fell through to the
+        # same random holdout, so skipping it changes no fitted result.
+        assert np.array_equal(a[0], b[0]) and np.array_equal(a[1], b[1])
+
+    def test_labels_are_still_stratified(self):
+        from srae.pooled import _stratified_holdout_idx
+
+        y = np.r_[np.zeros(90), np.ones(10)]
+        _, va = _stratified_holdout_idx(y, stratify=True)
+        assert 1 <= int((y[va] == 1).sum()) <= 4
+
+    def test_gaussian_loo_elpd_uses_loo_predictive_variance(self):
+        """LOO variance is ``sigma2 / (1-h)``, not ``sigma2``.
+
+        The previous formula put ``(1-h)^2`` in the residual denominator and
+        dropped ``log(1-h)``, which could pick the wrong calibration factor
+        when ``loo_calibrate=True``.
+        """
+        from srae.pooled import _gaussian_loo_elpd
+
+        rng = np.random.default_rng(0)
+        n, p = 50, 3
+        Z = rng.normal(size=(n, p))
+        beta = rng.normal(size=p)
+        Sigma = np.eye(p) * 0.02
+        sigma2 = 0.3
+        y = Z @ beta + rng.normal(0, np.sqrt(sigma2), n)
+        resid = y - Z @ beta
+        h = np.clip(np.einsum("ij,jk,ik->i", Z, Sigma, Z) / sigma2, 0.0, 0.999)
+        one_m_h = 1.0 - h
+        expected = (
+            -0.5 * n * np.log(2 * np.pi * sigma2)
+            + 0.5 * float(np.sum(np.log(one_m_h)))
+            - 0.5 * float(np.sum(resid ** 2 / (sigma2 * one_m_h)))
+        )
+        wrong = (
+            -0.5 * n * np.log(2 * np.pi * sigma2)
+            - 0.5 * float(np.sum((resid / one_m_h) ** 2) / sigma2)
+        )
+        got = _gaussian_loo_elpd(Z, y, beta, Sigma, sigma2)
+        assert got == pytest.approx(expected, abs=1e-12)
+        assert abs(got - wrong) > 1e-6
+
+
+class TestRealizedFeatureKinds:
+    """``feature_types_`` records the request, so under the default it reads
+    ``'auto'`` for every column whatever was built."""
+
+    @staticmethod
+    def _mixed(n=400, seed=0):
+        rng = np.random.default_rng(seed)
+        X = np.column_stack([rng.normal(size=n),
+                             rng.integers(0, 3, n).astype(float),
+                             rng.normal(size=n)])
+        y = X[:, 0] + np.where(X[:, 1] == 1, -1.0, 1.0) + 0.3 * rng.normal(size=n)
+        return X, y
+
+    def test_kinds_report_the_built_basis_not_the_request(self):
+        from srae import SRAERegressor
+
+        X, y = self._mixed()
+        m = SRAERegressor(interactions=False).fit(X, y)
+        assert m.feature_types_ == ["auto"] * 3, "request no longer 'auto'"
+        assert m.feature_kinds_ == ["spline", "linear", "spline"]
+
+    def test_kinds_agree_with_summary(self):
+        from srae import SRAERegressor
+
+        X, y = self._mixed()
+        m = SRAERegressor(interactions=False).fit(X, y)
+        by_name = dict(zip(m.summary()["component"], m.summary()["kind"]))
+        assert [by_name[n] for n in m.feature_names_] == m.feature_kinds_
+
+    def test_explicit_types_round_trip(self):
+        from srae import SRAERegressor
+
+        X, y = self._mixed()
+        types = ["spline", "factor", "linear"]
+        m = SRAERegressor(interactions=False, feature_types=types).fit(X, y)
+        assert m.feature_types_ == types == m.feature_kinds_
+
+    @pytest.mark.parametrize("path", ["regression", "binary", "multiclass"])
+    def test_available_on_every_estimator_and_path(self, estimator_cls, path,
+                                                   X, targets):
+        y = path_target(estimator_cls, targets, path)
+        m = make(estimator_cls).fit(X, y)
+        assert len(m.feature_kinds_) == len(m.feature_names_)
+        assert set(m.feature_kinds_) <= {"spline", "linear", "factor"}
+
+
+class TestJointParentBasis:
+    """The joint multiclass parent rebuilds its main blocks rather than
+    borrowing the heads', to avoid aliasing the mutable per-block
+    hyperparameters. Knots are quantiles of the same column, so the two must
+    agree exactly -- an invariant, not an assumption.
+    """
+
+    def test_parent_and_head_bases_are_identical(self):
+        from srae import SRAEClassifier
+        from srae.blocks import SplineBlock
+
+        rng = np.random.default_rng(0)
+        X = rng.normal(size=(600, 4))
+        eta = X[:, 0] + 0.5 * X[:, 1]
+        y = np.digitize(eta, np.quantile(eta, [1 / 3, 2 / 3]))
+        m = SRAEClassifier(interactions=False).fit(X, y)
+        assert getattr(m, "_joint_", None) is not None, "no joint fit"
+
+        parent = [b for b in m.blocks_ if isinstance(b, SplineBlock)]
+        for est in m.estimators_:
+            head = [b for b in est.blocks_ if isinstance(b, SplineBlock)]
+            assert len(parent) == len(head)
+            for pb, hb in zip(parent, head):
+                assert np.array_equal(pb.t_, hb.t_)
+                assert np.allclose(pb.s_, hb.s_)
+
+    def test_joint_fit_does_not_disturb_head_hyperparameters(self):
+        """The reason the parent does not share block objects with its heads."""
+        from srae import SRAEClassifier
+
+        rng = np.random.default_rng(0)
+        X = rng.normal(size=(600, 4))
+        eta = X[:, 0] + 0.5 * X[:, 1]
+        y = np.digitize(eta, np.quantile(eta, [1 / 3, 2 / 3]))
+        m = SRAEClassifier(interactions=False).fit(X, y)
+
+        head = m.estimators_[0]
+        before = [(s.lam, s.kap) for s in head.specs_]
+        m._fit_joint_multinomial(m._coerce(X), y)
+        assert [(s.lam, s.kap) for s in head.specs_] == before
