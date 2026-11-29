@@ -105,8 +105,10 @@ The Gaussian score uses :math:`z^\top\Sigma z + \sigma^2`; unlike the public
 regression predictor, it does not add the small intercept-sampling term
 :math:`\sigma^2/n`.  Logistic calibration scores moderated **binary**
 probabilities.  In a multiclass fit this calibration happens separately
-inside each one-vs-rest sub-model, whereas the parent estimator's default
-prediction link couples its logits with a softmax.
+inside each one-vs-rest sub-model.  Pooled and scale-integrated multiclass
+parents have no joint multinomial analogue yet, so their prediction link
+falls back to ``normalized_ovr`` (moderate each head, then row-normalize)
+rather than the Type-II parent's default ``joint`` link.
 
 .. warning::
 
@@ -194,6 +196,11 @@ overfitting.
    an approximation: the posterior is exact under the truncated prior.  Set
    ``min_f`` near 0 for an untruncated two-sided scale posterior.
 
+   Bounds must be finite and satisfy ``0 < min_f < max_f``. The underlying
+   ``log_f_prior_mean`` must be finite and may lie outside the truncated
+   support. Both samplers initialize inside that support by clipping the
+   mean in log coordinates before exponentiation.
+
 Sampler adequacy
 ~~~~~~~~~~~~~~~~
 
@@ -205,7 +212,11 @@ toward ~0.234 acceptance, and reports effective sample size and split-Rhat:
 .. code-block:: python
 
    m = SRAERegressorSI().fit(X, y)
-   m.min_ess_, m.max_rhat_          # worst case across f_lam, f_kap, f_sig
+   m.min_ess_, m.max_rhat_          # worst case across sampled coordinates
+
+With ``sample_sigma=False``, noise variance is fixed and ``f_sig`` is omitted
+from ``ess_`` and ``rhat_``. Its intentionally constant value does not
+contribute to the worst-case diagnostics.
 
 A ``RuntimeWarning`` is raised when ``ess_`` falls below 100 or ``rhat_``
 exceeds 1.05.  The defaults (``n_samples=2000``, ``n_burn=1000``,
@@ -237,10 +248,13 @@ of total variance,
 
 For binary classification, the moderated probabilities of :eq:`moderated` are
 averaged across draws.  For multiclass classification with the default link,
-one posterior logit draw from each one-vs-rest head is paired, each resulting
-class vector is passed through a softmax, and those probability vectors are
-averaged.  The legacy ``normalized_ovr`` link instead averages each head's
-moderated binary probabilities before row normalization.
+one conditional Gaussian posterior logit draw from each independently seeded
+one-vs-rest head is paired for every retained scale draw.  Its variance is
+:math:`z^\top\Sigma z`, so the softmax average includes both scale and
+coefficient uncertainty rather than only the conditional posterior means.  The
+resulting class vector is passed through a softmax and those probability
+vectors are averaged.  The legacy ``normalized_ovr`` link instead averages each
+head's moderated binary probabilities before row normalization.
 
 Diagnostics: ``accept_rate_`` (with ``adapt_step=True``, far from ~0.2–0.5
 signals a difficult posterior), ``ess_`` / ``rhat_`` / ``min_ess_`` /
@@ -255,6 +269,14 @@ subsample (at most 128 draws total) so memory stays bounded when the design
 is large. The predictive Monte Carlo average uses that finite subsample: it
 is still a valid estimator, but with larger Monte Carlo error than averaging
 over every retained draw.
+
+``Sigma_`` on a fitted SI estimator is the mixture covariance
+:math:`\mathbb{E}_f[\Sigma_f] + \mathrm{Var}_f[\beta_f]`. ``edf_`` is
+evaluated at the posterior-mean scale factors with the corresponding
+*conditional* covariance. Applying
+:math:`\sum_i (1 - a_i \Sigma_{ii})` to ``Sigma_`` therefore need not
+recover ``edf_`` — and can even go negative — because the between-draw
+variance of :math:`\beta` is not a conditional Gaussian posterior.
 
 .. _variant_selection:
 
@@ -281,8 +303,10 @@ Measured behaviour
 The only measurements this project stands behind are the ones a committed
 script reproduces: ``benchmarks/RESULTS.md``, regenerated with
 ``python benchmarks/run_benchmarks.py``.  Four public datasets, five-fold
-cross-validation, fixed seed.  Two patterns in it bear on the choice of
-variant.
+cross-validation, fixed seed.  The committed copy is currently stamped for
+0.0.10; regenerate before treating pooled-vs-Type-II or SI numbers as current
+for ≥0.0.11 (screening defaults changed selected pairs at :math:`p \ge 10`).
+Two patterns in the table bear on the choice of variant.
 
 **The pooled stack costs accuracy on these datasets.**  It was behind the
 plain Type-II estimator on every one — in :math:`R^2` for regression and in
@@ -292,13 +316,14 @@ aggressive, so verify against :class:`~srae.SRAERegressor` /
 uniformly safer.  It was developed for small-sample settings that these four
 datasets do not represent.
 
-**Scale integration mostly buys calibration, not accuracy.**  ``SI`` tracked
-the Type-II point estimate closely on regression :math:`R^2` while reporting
-interval coverage marginally closer to nominal, and improved held-out log-loss
-on both classification datasets — on the three-class problem substantially,
-though with slightly lower accuracy.  That is the trade it is designed for:
-integrating the hyperparameter scale widens intervals where the point estimate
-was overconfident.
+**Scale integration changes uncertainty, not necessarily accuracy.**  ``SI``
+integrates a global hyperparameter scale and can widen intervals where the
+point estimate is overconfident, but it is not a universal calibration
+guarantee. A coverage comparison is meaningful only after every replicate
+clears its ESS and split-Rhat diagnostics. The reproducible
+``benchmarks/run_coverage_sweep.py`` experiment enforces that gate and labels
+in-support and extrapolation-mixed test designs separately; regenerate it for
+the design of interest rather than relying on a fixed generic percentage.
 
 .. warning::
 

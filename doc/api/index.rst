@@ -62,6 +62,7 @@ use.
 
    fit_gaussian_eb
    fit_logistic_eb
+   screen_logistic_laplace
 
 .. autosummary::
    :toctree: generated/

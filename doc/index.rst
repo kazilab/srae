@@ -93,16 +93,30 @@ Scope and limitations
 
 - The model is restricted to smooth main effects and *selected pairwise*
   interactions; no three-way or higher terms.
-- Interaction discovery is greedy and conditional on the main-effect fit.  The
-  screening score is a conditional residual marginal likelihood, **not** an
-  exact Bayes factor for the full model — especially under the logistic
-  likelihood.
-- The product-correlation pre-ranking used when the candidate set exceeds
-  ``max_screen_pairs`` can miss interactions that are symmetric, masked, or
-  poorly represented by a centered product.
+- Interaction discovery is greedy and conditional on the current fit.  Blocks
+  are admitted one at a time with a refit between rounds, so each candidate is
+  scored against residuals that already carry every earlier block, but the
+  main coefficients and their hyperparameters are held fixed within a round.
+  The score is therefore a conditional marginal likelihood and **not** an exact
+  Bayes factor for the full model; it runs below what a joint refit yields.
+- Screening power under a Bernoulli likelihood is substantially lower than
+  under a Gaussian one at equal :math:`n`; this is a property of binary
+  observations, not of the score.
+- The pre-ranking used when the candidate set exceeds ``max_screen_pairs``
+  scores a quadratic surrogate, so it sees interactions that are even in either
+  argument, but a surface orthogonal to every degree-two product can still be
+  dropped before it is scored.  Raising ``max_screen_pairs`` to
+  :math:`\binom{p}{2}` disables the filter.
 - Uncertainty summaries condition on the estimated hyperparameters, the
   selected interaction set, and the fixed basis.  They do **not** propagate
-  interaction-selection uncertainty.
+  interaction-selection uncertainty.  Measured at nominal 90% on a 5-feature
+  additive truth, forcing all ten pairs in costs about 2 coverage points at
+  :math:`n = 100` and 0.3 at :math:`n = 400` — small beside the small-:math:`n`
+  shortfall present without interactions at all, but not zero.
+- Auto-dispatch gives low-cardinality features a single column linear in their
+  numeric codes, which misfits nominal and non-monotone effects.  ``fit``
+  detects this and warns, listing the features in ``needs_factor_``; the remedy
+  is ``feature_types='factor'``, which is not applied automatically.
 - Multiclass *structure* — which blocks, which interaction pairs — is
   discovered one-vs-rest, but since 0.0.10 the selected structure is refitted
   as a jointly estimated multinomial model and predictions come from its

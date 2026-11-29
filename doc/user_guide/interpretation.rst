@@ -127,8 +127,12 @@ Interactions
 ============
 
 ``interactions_`` is a list of dictionaries, each holding ``pair`` (the feature
-index tuple), ``name``, and ``screen_gain`` — the value of
-:eq:`screen_gain` for that pair.  Because tensor blocks are purified
+index tuple), ``name``, and ``screen_gain`` — the value of :eq:`screen_gain`
+for that pair under a Gaussian likelihood, or :eq:`screen_gain_logit` under a
+Bernoulli one.  The two are on the same log-evidence scale but are not the same
+functional, so gains are comparable within a model and across models of the
+same kind, not across the regression and classification paths.  Because tensor
+blocks are purified
 (:eq:`purification`), the plotted surface is the pairwise contribution left
 after projection against the represented marginal and parent-main-effect spans
 on the training data.  It is invariant to the other features' values, but
@@ -180,7 +184,8 @@ Plotting helpers
      - Grid of all main effects with credible bands.
    * - :func:`~srae.plot_interaction`
      - Heatmap of one purified interaction surface.  Takes an **integer
-       index** into ``interactions_``.
+       index** into ``interactions_``, and ``cls=`` on a multiclass model,
+       whose surfaces live on the one-vs-rest heads rather than the parent.
    * - :func:`~srae.plot_importance`
      - Components ranked by ``importance``.
    * - :func:`~srae.plot_evidence`
@@ -193,6 +198,11 @@ Feature labels
 Component labels are resolved at fit time into ``feature_names_``, with
 precedence: explicit ``feature_names`` argument, then DataFrame columns, then
 ``x0 … xp``.
+
+Labels must be unique after conversion to strings.  When interaction screening
+is enabled they must also not collide with generated ``name1*name2`` component
+labels; ambiguous labels are rejected at fit time rather than silently merging
+predictions or EDF diagnostics.
 
 The ``feature_names`` *constructor parameter* is never written to by ``fit``
 (required by the scikit-learn estimator contract), so refitting on a

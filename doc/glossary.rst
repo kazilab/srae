@@ -83,16 +83,45 @@ Glossary
       main-effect structure or finite-sample dependence.
 
    screening gain
-      The evidence improvement of a purified tensor block fitted to the
-      main-effects residuals, relative to a noise-only baseline
-      (:eq:`screen_gain`).  Compared against
-      ``interaction_gain_threshold``.  A conditional residual quantity, not an
-      exact Bayes factor.
+      The evidence improvement from admitting a purified tensor block, scored
+      under the likelihood the model is fitted with: for a Gaussian response
+      the block fitted to the residuals against a noise-only baseline
+      (:eq:`screen_gain`), for a Bernoulli response the block fitted inside the
+      linear predictor at the frozen offset (:eq:`screen_gain_logit`).  Compared
+      against ``interaction_gain_threshold``.  Conditional on the fit it was
+      scored against — the main effects plus any block already admitted — so not
+      an exact Bayes factor for the full model.
+
+   leakage
+      The inflation of a candidate pair's screening gain by a genuine surface
+      that is still in the residuals, typically a pair sharing one feature with
+      it.  Removed at its source by admitting blocks one at a time and
+      rescoring the shortlist after each refit (:ref:`screen_leakage`), rather
+      than bounded after the fact by ``max_interactions``.
+
+   deflation
+      The counterpart of leakage: the *suppression* of every other pair's
+      screening gain by a dominant surface still in the residuals, which
+      inflates the baseline variance the gain is measured against.  A genuine
+      but weaker pair can fall under ``interaction_gain_threshold`` on the first
+      pass and clear it by two orders of magnitude on the next.  Why the
+      re-screening shortlist retains every pair it scored rather than only those
+      that cleared (:ref:`screen_leakage`).
+
+   tensor surrogate
+      The cheap interaction-only basis the candidate pre-filter ranks pairs by:
+      products of a two-column quadratic (or drop-one indicator) marginal basis
+      per side, residualized against the additive span.  Spans degree-two
+      products, so unlike a single centered product it sees surfaces that are
+      even in one or both arguments.
 
    working residuals
-      The residual vector screening operates on: ordinary residuals for
+      The residual vector screening starts from: ordinary residuals for
       regression, gradient-space pseudo-residuals :math:`y_i - \mu_i` for
-      classification.
+      classification.  Both are mean-zero at the converged fit; only the
+      Gaussian ones are homoscedastic, which is why the Bernoulli path scores
+      candidates by refitting rather than by a marginal likelihood for the
+      residuals.
 
    moderated probability
       A binary predicted probability that accounts for posterior uncertainty

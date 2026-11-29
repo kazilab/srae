@@ -74,3 +74,23 @@ The full test suite runs with:
 .. code-block:: bash
 
    pytest
+
+Web application
+===============
+
+The local workbench is a FastAPI app in ``webapp/``. On Windows, run
+``start-srae.cmd`` from the project folder and open http://127.0.0.1:8770.
+
+With Docker on this Windows workspace, reuse the approved AlphaML SMTP and
+operator settings with:
+
+.. code-block:: powershell
+
+   .\start-srae-docker.cmd
+
+The compose file publishes the app on loopback port 8770. See
+``webapp/README.md`` for limits, data layout, and hosting notes. Accounts are
+enabled by default. Each user has private datasets and analyses, with a privacy
+notice, account-data export/deletion and email password recovery. See
+``webapp/ACCOUNTS.md`` for configuration, HTTPS settings and explicit migration
+of ownerless legacy records. AlphaML accounts are not imported.

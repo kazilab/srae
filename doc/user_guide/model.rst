@@ -144,6 +144,15 @@ the block design becomes
 after which directions that map to the (near-)zero function on the observed
 data are dropped, and the retained columns are scaled to unit RMS.
 
+For integral-penalty spline blocks, the affine null space is constructed
+explicitly from the constant and straight-line coefficient vectors. The
+remaining basis is computed using an SVD of a square root of the derivative
+penalty; its squared singular values give the positive penalty eigenvalues.
+This avoids squaring the condition number before decomposition and prevents
+small positive curvature penalties on skewed knot grids from being mistaken
+for zero penalties. After centering, exactly one straight-line null
+direction remains.
+
 The eigenvalues are normalized to :math:`\max_i s_i = 1`.  :eq:`roughness`
 carries units of :math:`x^{-3}`, so the same feature expressed in millimetres
 rather than metres would move every eigenvalue by :math:`10^{9}`; normalizing
@@ -236,7 +245,10 @@ spline basis they cannot support.
    low-cardinality feature that is nominal, or whose effect is non-monotone
    in those codes, is misspecified by this block and is fitted as flat ---
    the least-squares slope through a symmetric U-shape is approximately zero,
-   and :math:`\kappa_j` then shrinks what remains. No warning is raised.
+   and :math:`\kappa_j` then shrinks what remains. Under the default
+   ``feature_types='auto'``, ``fit`` detects this by scoring an indicator
+   basis against the residuals, warns, and lists the columns in
+   ``needs_factor_``; it does not change the basis for you.
 
    Prefer ``feature_types='factor'`` (or a per-column dict entry) for those
    columns so they use a :class:`~srae.blocks.FactorBlock`. Alternatives:
@@ -257,11 +269,14 @@ Factor blocks
 -------------
 
 A :class:`~srae.blocks.FactorBlock` models a nominal (or non-linear discrete)
-feature with drop-one dummy coding. The last sorted training level is the
-reference; the remaining :math:`K-1` columns are mean-centered, scaled to unit
-RMS, and given a shared null-space ARD precision :math:`\kappa_j` (every
-:math:`s_i = 0`). The block can represent arbitrary level means — including
-U-shapes — without assuming order.
+feature with the full level-indicator matrix projected onto an orthonormal
+:math:`K-1` contrast space.  The contrast columns are mean-centered and use
+one factor-wide RMS scale before receiving their shared null-space ARD
+precision :math:`\kappa_j` (every :math:`s_i = 0`).  A one-to-one relabelling
+of numeric category codes then only rotates the contrast coordinates, so the
+prior, evidence, and fitted level effects are invariant to which code happened
+to be used.  The block can represent arbitrary level means — including
+U-shapes — without assuming order or choosing a reference category.
 
 Declare factors explicitly via ``feature_types``::
 
@@ -269,9 +284,23 @@ Declare factors explicitly via ``feature_types``::
    SRAERegressor(feature_types=["factor", "auto", "linear"])
 
 Aliases ``'categorical'``, ``'nominal'`` and ``'cat'`` resolve to
-``'factor'``. After ``fit``, the requested types are on ``feature_types_``;
-the realized blocks are on ``blocks_`` (``kind`` is also reported by
-:meth:`~srae.SRAERegressor.summary`).
+``'factor'``.
+
+After ``fit``, ``feature_types_`` holds the *request* and ``feature_kinds_``
+holds what was built, both aligned with ``feature_names_``:
+
+.. code-block:: python
+
+   >>> m.feature_types_        # doctest: +SKIP
+   ['auto', 'auto', 'auto']
+   >>> m.feature_kinds_        # doctest: +SKIP
+   ['spline', 'linear', 'spline']
+
+Under the default ``'auto'`` the two differ, and only the second says anything
+about the fitted model -- so read ``feature_kinds_`` when the question is which
+basis a column actually got.  The same information appears as ``kind`` in
+:meth:`~srae.SRAERegressor.summary`, ranked by importance rather than in input
+order, and the fitted block objects themselves are on ``blocks_``.
 
 Shape functions for factors evaluate on the discrete training levels (not a
 dense linspace), and :func:`~srae.plot_shape_functions` draws them as
@@ -287,9 +316,13 @@ Tensor blocks
 
 Retained interactions use :class:`~srae.blocks.TensorBlock`, described in
 :ref:`interactions`.  Continuous sides use low-resolution B-spline
-marginals; factor sides use indicator marginals.  All retained directions are
-penalized (:math:`s_i = 1`), so a tensor block is governed by a single ridge
-precision :math:`\lambda_{jk}`.
+marginals; factor sides use indicator marginals.  The default penalty is the
+integrated squared second-derivative roughness of the surface (not a
+coefficient ridge); after rotation into that penalty's eigenbasis the
+eigenvalues are normalized so :math:`\max s_i = 1`, and a single precision
+:math:`\lambda_{jk}` governs the block.  Setting
+``TensorBlock.penalty = "ridge"`` restores the pre-0.0.8 isotropic ridge
+(:math:`s_i = 1` for every retained direction).
 
 The stacked design
 ==================
@@ -312,12 +345,13 @@ to its column range is held in the block's ``BlockSpec``, which is what lets
 Preprocessing expectations
 ==========================
 
-SRAE does **not** impute, encode strings, or validate inputs beyond shape
-checks. ``X`` must be a dense, fully numeric, finite 2-D array or DataFrame.
-Missing values, string categoricals, and sparse matrices are the caller's
-responsibility — put them in a :class:`~sklearn.pipeline.Pipeline` stage ahead
-of the estimator. Numeric codes for nominal levels can stay in ``X`` and be
-typed with ``feature_types='factor'``.
+SRAE does **not** impute or encode strings. ``X`` must be a dense, fully
+numeric, finite 2-D array or DataFrame: sparse input and non-finite values are
+rejected at the boundary with an explicit error. Missing values and string
+categoricals remain the caller's responsibility — put them in a
+:class:`~sklearn.pipeline.Pipeline` stage ahead of the estimator. Numeric
+codes for nominal levels can stay in ``X`` and be typed with
+``feature_types='factor'``.
 
 Feature scaling is *not* required: knots are quantile-based and every block is
 internally standardized.

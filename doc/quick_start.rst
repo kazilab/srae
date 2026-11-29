@@ -27,9 +27,9 @@ of that component's contribution on the training data:
 
    >>> model.summary()             # doctest: +SKIP
      component    kind  n_coef   edf  importance      lam  kappa
-   0     x0*x1  tensor       9  4.31        1.42     0.09    NaN
-   1        x1  spline      10  3.02        1.05    12.44   0.31
-   2        x0  spline      10  2.87        0.98    18.10   0.44
+   0     x0*x1  tensor      22  4.31        1.42     0.09    NaN
+   1        x1  spline      13  3.02        1.05    12.44   0.31
+   2        x0  spline      13  2.87        0.98    18.10   0.44
 
 Which pairwise interactions survived screening:
 
@@ -57,11 +57,14 @@ link (see :ref:`moderated_probabilities`):
 
 For multiclass models each class keeps its own fully transparent additive
 model, exposed through ``estimators_``.  ``shape_function`` takes a ``cls``
-argument, while ``summary`` returns rows for all classes.  The default
-prediction link applies a softmax to the stacked
-one-vs-rest log-odds; it does not apply the binary moderation formula to each
-head.  The scale-integrated classifier instead softmaxes paired posterior
-logit draws and averages the resulting probability vectors:
+argument, while ``summary`` returns rows for all classes.  Since 0.0.10
+the structure discovered one-vs-rest is refitted as a single joint multinomial
+model, and the default prediction link moderates *that* posterior's logits
+toward :math:`1/K` — reducing exactly to the binary formula at :math:`K = 2`.
+The pooled variants have no joint analogue and fall back to moderating each
+head and normalizing the row; the scale-integrated classifier instead softmaxes
+paired conditional-Gaussian posterior logit draws (including each head's
+Laplace covariance) and averages the resulting probability vectors:
 
 .. code-block:: python
 

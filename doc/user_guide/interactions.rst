@@ -197,8 +197,8 @@ of it — are pinned by ``TestTensorPenalty`` in ``tests/test_api.py``.
 Working residuals
 =================
 
-Screening operates on residuals from the main-effects fit.  For regression
-these are ordinary residuals, and for classification they are gradient-space
+Screening starts from residuals of the main-effects fit.  For regression these
+are ordinary residuals, and for classification they are gradient-space
 pseudo-residuals:
 
 .. math::
@@ -209,12 +209,26 @@ pseudo-residuals:
    r_i^{\text{logit}} = y_i - \operatorname{sigmoid}\!\left(
                         \mathbf{z}_i^{\top}\hat{\boldsymbol{\beta}}\right).
 
+Both are mean-zero by construction — the intercept's score equation forces
+:math:`\sum_i r_i \approx 0` at the converged fit — but only
+:math:`r^{\text{gauss}}` is homoscedastic.  The Gaussian screen is a marginal
+likelihood *for* :math:`r^{\text{gauss}}`; the Bernoulli screen uses
+:math:`r^{\text{logit}}` only to rank candidates in the pre-filter, and scores
+them by refitting inside the linear predictor (:ref:`logistic_screen`).
+
 The evidence gain
 =================
 
-For each candidate pair, a Gaussian empirical-Bayes model is fitted to the
-residuals using only the purified tensor block, and its evidence is compared
-against a noise-only baseline.  With :math:`\hat{v} = \operatorname{Var}(r)`,
+Each candidate is scored under the same likelihood the model is fitted with.
+The two paths therefore differ, and the Gaussian one is not reused for
+classification.
+
+Gaussian responses
+------------------
+
+A Gaussian empirical-Bayes model is fitted to the residuals using only the
+purified tensor block, and its evidence is compared against a noise-only
+baseline.  With :math:`\hat{v} = \operatorname{Var}(r)`,
 
 .. math::
    :label: screen_gain
@@ -227,20 +241,94 @@ against a noise-only baseline.  With :math:`\hat{v} = \operatorname{Var}(r)`,
    \underbrace{\left(-\tfrac{n}{2}
         \left[\log(2\pi\hat{v}) + 1\right]\right)}_{\text{noise only}} .
 
-Pairs are sorted by gain; those exceeding ``interaction_gain_threshold``
-(default 4.0, on the log-evidence / nats scale) are kept, up to
-``max_interactions`` (default 8).  The retained pairs and their gains are
-exposed in ``interactions_``.  The model is then **refitted jointly** with main
-effects and the selected tensor blocks together — the screening fit is used
-only for ranking.
+The baseline is the *fully profiled* Gaussian log-likelihood of the residuals:
+because :math:`\hat v` is the centered variance, both the mean and the variance
+are profiled out, so :eq:`screen_gain` does not assume mean-zero residuals.
+
+.. _logistic_screen:
+
+Bernoulli responses
+-------------------
+
+Scoring :math:`r^{\text{logit}}` with :eq:`screen_gain` would be incoherent in
+three separate ways.  The conditional variance of :math:`y_i - \mu_i` is
+:math:`\mu_i(1-\mu_i)`, which varies from row to row, so a single Gaussian
+:math:`\sigma^2` cannot describe it; the response is Bernoulli rather than
+Gaussian; and a free :math:`\sigma^2` rescales the residuals in the fitted
+model but not in the baseline, which inflates the gain.  None of that is
+visible when the base rate is near :math:`0.5` and the weights are almost
+constant — it bites once they are not.
+
+The candidate block is therefore fitted *inside* the linear predictor, at the
+frozen main-effect offset :math:`\hat\eta = \mathbf{Z}\hat{\boldsymbol\beta}`,
+and scored by Laplace evidence:
+
+.. math::
+   :label: screen_gain_logit
+
+   \text{gain}_{jk}
+   \;=\;
+   \underbrace{\left[
+      \ell(\hat{\boldsymbol\gamma})
+      - \tfrac{1}{2}\hat{\boldsymbol\gamma}^{\top}\mathbf{A}\hat{\boldsymbol\gamma}
+      + \tfrac{1}{2}\log|\mathbf{A}|
+      - \tfrac{1}{2}\log\bigl|
+          \mathbf{T}^{\top}\mathbf{W}\mathbf{T} + \mathbf{A}\bigr|
+   \right]}_{\text{block fitted at the offset}}
+   \;-\;
+   \underbrace{\ell(\mathbf{0})}_{\text{offset only}},
+
+where :math:`\ell(\boldsymbol\gamma)` is the Bernoulli log-likelihood at
+:math:`\hat\eta + \mathbf{T}^{\text{pure}}_{jk}\boldsymbol\gamma`,
+:math:`\hat{\boldsymbol\gamma}` its penalized MAP, and
+:math:`\mathbf{W} = \operatorname{diag}(\mu(1-\mu))` the observed information
+there — the same Newton/IRLS weights the fitted engine uses (:ref:`laplace`).
+The offset-only model has no free parameters, so
+its evidence is its log-likelihood and the difference is a log Bayes factor for
+the block.  The curvature is re-evaluated at :math:`\hat{\boldsymbol\gamma}`
+rather than frozen at :math:`\boldsymbol\gamma = \mathbf{0}`, so this is a
+Laplace evidence and not a score test.
+
+Both paths
+----------
+
+Both screens feed the same greedy admission loop (:ref:`screen_leakage`):
+pairs are scored by gain, the best pair that clears
+``interaction_gain_threshold`` (default 4.0, on the log-evidence / nats scale)
+is admitted, the model is refit, and the shortlist is rescored against the
+updated residuals, up to ``max_interactions`` (default 8).  The retained pairs
+and the gain from the round that admitted them are exposed in
+``interactions_``.  A final joint refit of main effects with the selected
+tensor blocks is what the fitted object reports; the screening fits are used
+only for ranking and admission.
 
 .. warning::
 
-   :eq:`screen_gain` is a *conditional residual* marginal likelihood, not an
-   exact Bayes factor for the full model.  It conditions on the main-effect fit
-   and, under the logistic likelihood, additionally on a Gaussian
-   approximation to gradient-space residuals.  The threshold is a structural
-   setting, not a calibrated false-discovery control.
+   Both gains are *conditional* marginal likelihoods, not exact Bayes factors
+   for the full model.  Within a round they condition on the fit so far: the
+   coefficients and hyperparameters already in the model are held fixed while
+   the candidate is scored, and are only allowed to readjust in the joint
+   refit after admission.  The threshold is a structural setting, not a
+   calibrated false-discovery control.
+
+.. note::
+
+   Conditioning usually costs evidence rather than manufacturing it, so
+   :eq:`screen_gain_logit` often runs *below* the evidence change an actual
+   joint logistic refit produces.  Measured on a planted pair at
+   :math:`n = 150 \ldots 400` with a balanced base rate, the screen recovered
+   the joint evidence change to within 9–15 %, from below.  Under a
+   10 % base rate — where the weights span more than two orders of magnitude —
+   it stayed conservative, while :eq:`screen_gain` applied to the same
+   residuals overstated the joint refit by roughly 47 %.  Over-statement is the
+   dangerous direction for a fixed threshold, which is why the paths differ.
+
+   That said, the inequality is **not universal**.  Because the screen holds
+   main-effect coefficients and hyperparameters fixed, a candidate that mostly
+   redistributes signal already captured by the mains can score a small
+   positive conditional gain while a joint refit of the same design *lowers*
+   the evidence.  Treat the screen as a ranking device under a fixed
+   threshold, not as a lower bound on the joint Bayes factor.
 
 What the threshold is and is not calibrated against
 ---------------------------------------------------
@@ -289,47 +377,208 @@ seeds, comparing the retired ridge against the roughness penalty:
 The gain scale is preserved, so 4.0 carries over unchanged; under a pure null
 the roughness penalty is if anything marginally more conservative.
 
-.. warning::
+The default was re-measured again when the Bernoulli screen replaced the
+Gaussian one, on the same five-feature design over four seeds:
 
-   The "best null pair" column exceeds 4.0 once a strong real interaction is
-   present, under both penalties.  Residual leakage from a large planted term
-   inflates the scores of pairs sharing a feature with it.  This is a
-   pre-existing property of conditional residual screening, not a consequence
-   of the penalty change, and it is why ``max_interactions`` matters: the
-   planted pair ranks far above the leakage, but the leakage can still clear a
-   fixed threshold.
+.. list-table::
+   :header-rows: 1
+   :widths: 22 10 24 22 22
+
+   * - screen
+     - :math:`n`
+     - gain, planted pair
+     - gain, best null pair
+     - planted pair found
+   * - Gaussian on residuals
+     - 150
+     - 8.4
+     - 0.77
+     - 4/4
+   * - Bernoulli Laplace
+     - 150
+     - 8.2
+     - 0.73
+     - 4/4
+   * - Gaussian on residuals
+     - 400
+     - 39.8
+     - 0.89
+     - 4/4
+   * - Bernoulli Laplace
+     - 400
+     - 39.3
+     - 0.93
+     - 4/4
+
+The scale again carries over, so 4.0 is unchanged.  On a balanced design the
+two screens agree closely, which is why the misspecification went unnoticed;
+they diverge under imbalance, where the old one overstates
+(:ref:`logistic_screen`).  The change is one of coherence and of behaviour in
+the tail, not a power increase — see :ref:`screen_power` for what it does not
+fix.
+
+.. _screen_leakage:
+
+Leakage, and why admission is greedy
+====================================
+
+The "best null pair" column above exceeds 4.0 once a strong real interaction is
+present.  This is *leakage*: every candidate is scored against residuals that
+still contain the genuine surface, so pairs sharing a feature with it clear the
+threshold on borrowed signal.  On one measured design (:math:`n = 400`, a
+planted :math:`2.0\,x_0 x_1`) the real pair scored 467 nats and ``x0*x4`` and
+``x1*x4`` scored 8.7 and 6.2 — both above 4.0, neither real.
+
+Screening therefore admits **one block at a time**:
+
+.. math::
+
+   \text{repeat:}\quad
+   \text{score the shortlist against } \mathbf{r}^{(t)}
+   \;\to\;
+   \text{admit the best pair if it clears } \tau
+   \;\to\;
+   \text{refit}
+   \;\to\;
+   \mathbf{r}^{(t+1)}
+
+Once :math:`x_0 x_1` is in the model its surface is gone from the residuals, and
+the companions it was lending signal to no longer clear the threshold.  The
+expensive pre-filter pass over all :math:`\binom{p}{2}` candidates still happens
+once, since re-screening rounds pass an explicit shortlist; the added cost is one
+refit per admitted block plus a rescore of the retained candidates.  On the
+design above, admission dropped from 1.4 pairs per fit to 1.0, all of them real.
+
+Deflation, and what the shortlist has to carry
+----------------------------------------------
+
+Leakage is not the only thing a dominant surface does to a round.  It also
+*deflates* every other pair.  The Gaussian baseline in :eq:`screen_gain` is the
+profiled likelihood at :math:`\hat v = \operatorname{Var}(r)`, and an unmodelled
+surface is still in :math:`r` — so a genuine companion is scored against
+inflated noise and its gain shrinks by orders of magnitude.
+
+On a measured design (:math:`n = 500`, a planted :math:`8.0\,x_0 x_1` alongside a
+genuine :math:`1.2\,x_2 x_3`), :math:`x_2 x_3` scored **2.5 nats** against the
+main-effect residuals — under the threshold — and **217.6** in the very next
+round, once :math:`x_0 x_1` had been admitted.  Scored on its own, with no
+dominant surface present, the same pair is worth about 400.
+
+The shortlist therefore carries **every pair scored in the round**, not only the
+ones that cleared :math:`\tau`:
+
+.. important::
+
+   A gain is comparable to ``interaction_gain_threshold`` only *within the round
+   that produced it*.  Truncating the shortlist at the threshold would discard a
+   deflated candidate before the round in which it becomes visible — repeating,
+   one stage later, the pre-filter defect of dropping a pair that is then never
+   scored again.
+
+The cost of carrying the rest is bounded by ``max_screen_pairs``, the budget
+already opted into, and is paid only per admitted block: on a design where
+nothing clears, the loop runs one round and the retention costs nothing.
+Recall is bought at a small, measured precision cost — on a purely additive
+truth at :math:`p = 30` over 24 seeds, spurious admissions rise from 0.46 to
+0.54 per fit, against a threshold that was already admitting 0.46 there.  The
+old behaviour's slightly lower count came from truncation, not from control.
+
+Three consequences worth stating plainly:
+
+* ``max_interactions`` is a cap, not the mechanism that controls false
+  discovery.  Before this change it was doing that job by accident.
+* Neither is the shortlist.  What gates admission is the threshold, in the
+  round where the candidate is scored against clean residuals.
+* ``screen_gain`` in ``interactions_`` is the gain in the round that admitted
+  that block, conditional on every block admitted before it — not a gain
+  against the main-effect fit alone.
 
 Candidate pre-ranking
 =====================
 
 When :math:`\binom{p}{2}` exceeds ``max_screen_pairs`` (default 40), fitting
-every candidate is wasteful.  A cheap filter first ranks pairs by the absolute
-correlation between the centered product :math:`\tilde{x}_j \tilde{x}_k` and
-the residual vector,
+every candidate is wasteful — purification alone costs about 2.6 ms per pair at
+:math:`n = 1200`, roughly eight times the EM fit that follows it.  A cheap
+filter first ranks pairs by the score statistic of a small *tensor surrogate*:
+the same construction as a purified tensor block, with a two-column marginal
+basis in place of the spline.
+
+Each side contributes
 
 .. math::
 
-   \rho_{jk} \;=\;
-   \frac{\left\lvert
-      (\tilde{x}_j \odot \tilde{x}_k - \overline{\tilde{x}_j \odot \tilde{x}_k})
-      ^{\top} \tilde{\mathbf{r}}
-   \right\rvert}
-   {\left\lVert \tilde{x}_j \odot \tilde{x}_k -
-      \overline{\tilde{x}_j \odot \tilde{x}_k}\right\rVert \,
-    \left\lVert \tilde{\mathbf{r}} \right\rVert},
+   M_j \;=\;
+   \begin{cases}
+     \dfrac{1}{s_j}\left[\,c_j,\; c_j^{2}\,\right], & x_j \text{ continuous},\\[6pt]
+     \left[\,\mathbb{1}[x_j = \ell_1],\;\dots,\;
+             \mathbb{1}[x_j = \ell_{K-1}]\,\right],
+       & x_j \text{ a factor},\ K \le 6,
+   \end{cases}
 
-and only the top ``max_screen_pairs`` proceed to the full evidence
-computation.
+with :math:`c_j = x_j - \bar x_j` the centered column and
+:math:`s_j = \mathrm{sd}(c_j)` — i.e. the whole two-column block is divided
+by :math:`s_j`, not the columnwise standardization
+:math:`[c_j/s_j,\,(c_j/s_j)^2]`.  The score statistic is invariant to any
+invertible column scaling of a full-rank surrogate Gram, so the distinction
+does not change rankings; the formula here matches the implementation.  The
+surrogate is the product of the two marginal bases, residualized against the
+additive span they sit in:
 
-.. admonition:: Known blind spot
-   :class: warning
+.. math::
 
-   This pre-filter is a *linear-in-the-product* screen.  Interactions that are
-   symmetric about a feature's mean, masked by strong main effects, or
-   otherwise poorly represented by a centered product can be discarded before
-   they are ever scored.  Raise ``max_screen_pairs`` — up to
-   :math:`\binom{p}{2}`, which disables the filter entirely — when a false
-   negative is more costly than the extra computation.
+   U_{jk} \;=\;
+   \left(\mathbf{I} - A_{jk} A_{jk}^{+}\right)
+   \left(M_j \otimes_{\text{row}} M_k\right),
+   \qquad
+   A_{jk} = \left[\,\mathbf{1},\; M_j,\; M_k\,\right],
+
+which is the cheap analogue of the purification in :eq:`purification` — without
+it, a column such as :math:`z_j^2 z_k^2` would score on main-effect curvature
+the main blocks have already absorbed.  Pairs are then ranked by the
+multi-degree-of-freedom score statistic in the metric the screen itself uses,
+
+.. math::
+
+   S_{jk} \;=\;
+   \left(U_{jk}^{\top} \mathbf{r}\right)^{\top}
+   \left(U_{jk}^{\top} \mathbf{W}\, U_{jk}\right)^{+}
+   \left(U_{jk}^{\top} \mathbf{r}\right),
+
+with :math:`\mathbf{W} = \mathbf{I}` for a Gaussian response and the observed
+information of the main-effect fit for a Bernoulli one.  Ranking by an
+unweighted metric would discard candidates the weighted screen would have kept.
+Only the top ``max_screen_pairs`` proceed to the full evidence computation.
+
+Why not a single product
+------------------------
+
+Ranking by :math:`\lvert \mathrm{corr}(\tilde{x}_j \odot \tilde{x}_k,
+\mathbf{r}) \rvert` — one degree of freedom — is blind to any surface that is
+*even* in one of its arguments, because the product is odd there and the
+statistic is then pure noise.  A discarded pair is never scored at all, and no
+threshold or ``max_interactions`` setting can recover it; this is strictly worse
+than a pair that is scored and rejected.
+
+Measured on :math:`4\lvert x_0\rvert \lvert x_1\rvert` at :math:`p = 30`
+(435 pairs, 40 kept), the product statistic ranked the true pair 73rd and 301st
+on two of six seeds, dropping a surface worth about 1450 nats before it could be
+scored.  The surrogate ranks it first on all six, and first on
+:math:`\lvert x_0 \rvert x_1`, :math:`x_0 x_1`, and :math:`x_0^2 x_1^2` as well
+— the four extra columns cost nothing on the plain bilinear case.  Indicator
+marginals also make the ranking invariant to how a factor's categories happen
+to be numbered, matching the tensor block itself
+(:ref:`tensor_invariance`).
+
+.. note::
+
+   Two residual limits.  A factor with more than six levels falls back to a
+   quadratic in its numeric codes, to keep the surrogate's width bounded — that
+   is the whole point of a pre-filter.  And the surrogate is quadratic, so a
+   surface orthogonal to every degree-two product can still be missed.  Raise
+   ``max_screen_pairs`` — up to :math:`\binom{p}{2}`, which disables the filter
+   entirely — when a false negative is more costly than the extra computation.
+
+.. _screen_power:
 
 Practical calibration
 =====================
@@ -340,8 +589,18 @@ interaction needs appreciably more data to clear the same threshold.
 
 On a smooth additive design with a planted :math:`x_0 x_1` term of comparable
 strength, the pair is recovered at :math:`n = 80` under the Gaussian
-likelihood, but is not selected at that size under the Bernoulli likelihood —
-all variants return an empty ``interactions_`` until roughly :math:`n = 400`.
+likelihood.  Under the Bernoulli likelihood it is not selected at that size:
+over four seeds the planted gain averaged 2.1 nats at :math:`n = 80` and
+cleared the threshold in one seed of four, reaching 4/4 by :math:`n = 150`.
+The test fixtures use :math:`n = 400`, which carries margin across all four
+variants.
+
+This deficit is *information-theoretic, not a screening artifact*.  Making the
+screen coherent (:ref:`logistic_screen`) left the detection sizes unchanged,
+because the same Bernoulli observations simply say less about a smooth
+interaction surface than Gaussian ones of comparable signal.  A coherent screen
+shrinks the gap to the Gaussian case only insofar as it stops mis-scoring; it
+cannot close it.
 
 .. important::
 
@@ -368,8 +627,8 @@ Controlling the search
      - Minimum evidence gain in nats.  Lower admits more surfaces.
    * - ``max_interactions``
      - ``8``
-     - Hard cap on retained surfaces, applied after thresholding.
+     - Hard cap on admitted surfaces, and so on re-screening rounds.
    * - ``max_screen_pairs``
      - ``40``
-     - Candidates scored by full evidence; above this the product-correlation
+     - Candidates scored by full evidence; above this the tensor-surrogate
        pre-filter engages.

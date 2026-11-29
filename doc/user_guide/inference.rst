@@ -152,7 +152,11 @@ giving the approximate log evidence
    + \tfrac{1}{2}\sum_i \log a_i
    - \tfrac{1}{2}\log\lvert\mathbf{H}\rvert ,
 
-which is then maximized by the same posterior-moment fixed-point updates.
+For a binary fit, SRAE maximizes this stated Laplace objective directly over
+the log precisions.  Its gradient includes both the explicit precision terms
+and the dependence of the IRLS curvature :math:`\mathbf{W}` on the MAP.  The
+older posterior-moment update would omit that latter derivative and can stop
+away from a stationary point of the displayed objective.
 
 The quadratic prior term appears **once**, inside
 :math:`\ell(\hat{\boldsymbol{\beta}})` as defined above; the
@@ -164,9 +168,10 @@ implementation spells the same quantity as
 
 .. warning::
 
-   This path is approximate.  The monotone-ascent guarantee of the Gaussian EM
-   argument does **not** carry over, and an individual fit's evidence trace in
-   ``evidence_history_`` may be non-monotone.
+   This path is approximate because the coefficient integral is Laplace-
+   approximated, not because its reported binary objective is left
+   unoptimized.  The optimizer is bounded in log-precision coordinates, so do
+   not treat a boundary solution as an ordinary interior uncertainty estimate.
 
 .. _edf:
 
@@ -226,23 +231,29 @@ Multiclass probabilities
 
 Since 0.0.10 the default ``multiclass_link="joint"`` refits the structure
 discovered one-vs-rest as a **joint multinomial model** and predicts from its
-Laplace posterior, moderating toward the :math:`K`-class neutral point:
+Laplace posterior by Monte Carlo:
 
 .. math::
    :label: moderated_mc
 
-   \mathbf{p} \;=\; \operatorname{softmax}\!\left(
-      \frac{\boldsymbol{\eta}}{\sqrt{1 + \pi\bar{\nu}/8}}
-   \right),
+   \mathbf{p}
+   \;=\;
+   \frac{1}{M}\sum_{m=1}^{M}
+   \operatorname{softmax}\!\big(\boldsymbol{\eta}^{(m)}\big),
    \qquad
-   \bar{\nu} \;=\; \operatorname*{mean}_{k<l}
-      \operatorname{Var}\!\left(\eta_k - \eta_l\right),
+   \boldsymbol{\gamma}^{(m)} \sim \mathcal{N}(\hat{\boldsymbol{\gamma}},
+                                            \boldsymbol{\Sigma}),
+   \qquad
+   \boldsymbol{\eta}^{(m)}
+   \;=\;
+   \mathbf{Z}\,\boldsymbol{\gamma}^{(m)}\,\mathbf{C}^{\top},
 
-with the class logits carried in a sum-to-zero contrast basis.  A *common*
-factor per row, rather than one per class, is what keeps the link independent
-of class labelling: adding a constant to every logit leaves a softmax
-unchanged.  At :math:`K = 2` both :eq:`moderated_mc` and the joint engine
-reduce exactly to their binary counterparts.
+with coefficients in the sum-to-zero contrast basis. Softmax is nonlinear, so
+shrinking the *mean* logits by a single average contrast variance is not the
+posterior predictive and can make distinct covariances with the same average
+indistinguishable; averaging softmaxed draws uses the full joint covariance.
+The draw count and seed are fixed for reproducibility
+(``_JOINT_MC_DRAWS``, ``_JOINT_MC_SEED``).
 
 Two legacy routes remain, for reproducing published results.
 ``multiclass_link="softmax"`` (the 0.0.6-0.0.9 default) softmaxes the
@@ -259,11 +270,15 @@ moderates each head and divides by the row sum.
    binary fits leave the cross-class Hessian blocks at zero, so no coherent
    covariance between class surfaces exists to moderate with.
 
-The pooled and scale-integrated variants override the multiclass fit with
-machinery that has no joint analogue yet, so they fall back to
-``normalized_ovr``.  The scale-integrated classifier instead preserves its
-scale uncertainty by softmaxing paired posterior logit draws and averaging the
-resulting probability vectors.
+The pooled variants override the multiclass fit with machinery that has no
+joint analogue yet, so they fall back to ``normalized_ovr``. The
+scale-integrated classifier instead samples one
+conditional Gaussian posterior logit from each independently seeded head for
+each retained scale draw -- including the per-head Laplace variance
+:math:`z^\top\Sigma z` -- then softmaxes and averages the resulting probability
+vectors.  This preserves both the global-scale mixture and each binary head's
+conditional coefficient uncertainty, but remains a product of independent
+one-vs-rest posterior approximations rather than a joint multinomial posterior.
 
 Predictive distribution for regression
 ======================================
