@@ -32,10 +32,11 @@ Drop-in::
 from __future__ import annotations
 
 import numpy as np
-from scipy.linalg import cho_factor, cho_solve
+from scipy.linalg import cho_solve
 
 from .inference import (
     _assemble_precision,
+    _cho,
     _map_logistic,
     _sigmoid,
     _A_MIN,
@@ -173,13 +174,19 @@ def _em_update_pooled(
 
 
 def _total_edf(blocks, a, dSig, scale=1.0):
+    """Per-block edf dict plus the capacity total used by the edf budget.
+
+    The returned ``edf`` includes the intercept so ``edf_`` keys match the
+    plain Type-II estimator.  The scalar ``total`` still excludes it: the
+    capacity budget is for feature/interaction blocks, not the fixed nearly-
+    flat intercept prior.
+    """
     total, edf = 0.0, {}
     for b in blocks:
-        if isinstance(b, _InterceptSpec):
-            continue
         e = b.edf(a[b.sl], dSig[b.sl], scale=scale)
         edf[b.name] = e
-        total += e
+        if not isinstance(b, _InterceptSpec):
+            total += e
     return total, edf
 
 
@@ -248,7 +255,7 @@ def _enforce_edf_budget_gaussian(Z, y, blocks, sigma2, max_total_edf, M=None):
     def posterior(sig2):
         a = _assemble_precision(blocks)
         H = M / sig2 + np.diag(a)
-        c, low = cho_factor(H, lower=True)
+        c, low = _cho(H, "pooled Gaussian posterior precision")
         beta = cho_solve((c, low), Zty / sig2)
         Sigma = cho_solve((c, low), Ieye)
         total, edf = _total_edf(blocks, a, np.diag(Sigma))
@@ -321,11 +328,20 @@ def _enforce_edf_budget_logistic(Z, y, blocks, max_total_edf, beta0):
 # Holdout / LOO global calibration
 # ---------------------------------------------------------------------------
 
-def _stratified_holdout_idx(y, frac=0.25, seed=0):
+def _stratified_holdout_idx(y, frac=0.25, seed=0, stratify=True):
+    """Train/validation indices, stratified by label when ``y`` is categorical.
+
+    ``stratify=False`` goes straight to the random split. On a continuous
+    target every value is its own level, so the stratified branch would loop
+    once per row with an O(n) ``y == c`` scan inside -- quadratic work whose
+    every class then holds a single row, contributes nothing, and lands in the
+    random fallback below regardless. The Gaussian caller therefore says so
+    rather than letting ``np.unique`` discover it the expensive way.
+    """
     y = np.asarray(y).ravel()
     n = len(y)
     rng = np.random.default_rng(seed)
-    classes = np.unique(y)
+    classes = np.unique(y) if stratify else np.empty(0)
     val_idx = []
     for c in classes:
         idx = np.where(y == c)[0]
@@ -358,7 +374,7 @@ def _gaussian_holdout_score(Z, y, blocks, sigma2, tr, va, M_full=None):
     Zty = Ztr.T @ ytr
     a = _assemble_precision(blocks)
     H = M / sigma2 + np.diag(a)
-    c, low = cho_factor(H, lower=True)
+    c, low = _cho(H, "pooled Gaussian holdout precision")
     beta = cho_solve((c, low), Zty / sigma2)
     Sigma = cho_solve((c, low), np.eye(Z.shape[1]))
     Zva = Z[va]
@@ -387,7 +403,7 @@ def _logistic_holdout_score(Z, y, blocks, beta0, tr, va):
 
 
 def _holdout_calibrate_gaussian(Z, y, blocks, sigma2, frac=0.25, seed=0, n_grid=20):
-    tr, va = _stratified_holdout_idx(y, frac=frac, seed=seed)
+    tr, va = _stratified_holdout_idx(y, frac=frac, seed=seed, stratify=False)
     if len(va) < 2 or len(tr) < 5:
         return 1.0, None
     saved = _save_hypers(blocks)
@@ -444,13 +460,24 @@ def _holdout_calibrate_logistic(Z, y, blocks, beta0, frac=0.25, seed=0, n_grid=2
 
 
 def _gaussian_loo_elpd(Z, y, beta, Sigma, sigma2):
+    """Approximate Gaussian LOO expected log predictive density.
+
+    For a linear smoother with leverages ``h_i = z_i' Sigma z_i / sigma2``,
+    the leave-one-out residual is ``e_i / (1 - h_i)`` and the LOO predictive
+    variance is ``sigma2 / (1 - h_i)``. Scoring the inflated residual under
+    variance ``sigma2`` (i.e. putting ``(1-h)^2`` in the denominator and
+    dropping ``log(1-h)``) is incorrect and can pick the wrong calibration
+    factor when ``loo_calibrate=True``.
+    """
     resid = y - Z @ beta
     var_f = np.einsum("ij,jk,ik->i", Z, Sigma, Z)
     h = np.clip(var_f / max(sigma2, 1e-12), 0.0, 0.999)
-    loo_resid = resid / (1.0 - h)
-    n = len(y)
-    return float(-0.5 * n * np.log(2 * np.pi * sigma2)
-                 - 0.5 * np.sum(loo_resid ** 2) / sigma2)
+    one_m_h = np.clip(1.0 - h, 1e-12, None)
+    return float(
+        -0.5 * len(y) * np.log(2 * np.pi * sigma2)
+        + 0.5 * float(np.sum(np.log(one_m_h)))
+        - 0.5 * float(np.sum(resid ** 2 / (sigma2 * one_m_h)))
+    )
 
 
 def _logistic_loo_elpd(Z, y, beta, Sigma):
@@ -475,7 +502,7 @@ def _loo_calibrate_gaussian(Z, y, blocks, sigma2, M=None, n_grid=20):
         _apply_factor_from_saved(blocks, saved, fac)
         a = _assemble_precision(blocks)
         H = M / sigma2 + np.diag(a)
-        c, low = cho_factor(H, lower=True)
+        c, low = _cho(H, "pooled Gaussian posterior precision")
         beta = cho_solve((c, low), Zty / sigma2)
         Sigma = cho_solve((c, low), Ieye)
         return _gaussian_loo_elpd(Z, y, beta, Sigma, sigma2), beta, Sigma
@@ -489,7 +516,7 @@ def _loo_calibrate_gaussian(Z, y, blocks, sigma2, M=None, n_grid=20):
     _apply_factor_from_saved(blocks, saved, best_f)
     a = _assemble_precision(blocks)
     H = M / sigma2 + np.diag(a)
-    c, low = cho_factor(H, lower=True)
+    c, low = _cho(H, "pooled Gaussian LOO precision")
     beta = cho_solve((c, low), Zty / sigma2)
     Sigma = cho_solve((c, low), Ieye)
     return beta, Sigma, float(best_f), float(best_s)
@@ -531,11 +558,12 @@ def _run_gaussian_em(
     lam_bar = kap_bar = 1.0
     beta = np.zeros(p)
     Sigma = Ieye.copy()
+    it = -1        # bound even when max_iter == 0; n_iter is then 0
 
     for it in range(max_iter):
         a = _assemble_precision(blocks)
         H = M / sigma2 + np.diag(a)
-        c, low = cho_factor(H, lower=True)
+        c, low = _cho(H, "pooled Gaussian posterior precision")
         beta = cho_solve((c, low), Zty / sigma2)
         Sigma = cho_solve((c, low), Ieye)
         dSig = np.diag(Sigma).copy()
@@ -572,6 +600,15 @@ def _run_gaussian_em(
             break
         prev = evidence
 
+    # Refresh the posterior at the final M-step hyperparameters so returned
+    # beta/Sigma match the assembled precisions (same contract as the core
+    # Type-II engine). Without this, prune/budget would read edf from a new A
+    # against an old Sigma.
+    a = _assemble_precision(blocks)
+    H = M / sigma2 + np.diag(a)
+    c, low = _cho(H, "pooled Gaussian posterior precision")
+    beta = cho_solve((c, low), Zty / sigma2)
+    Sigma = cho_solve((c, low), Ieye)
     return beta, Sigma, sigma2, history, lam_bar, kap_bar, it + 1
 
 
@@ -585,6 +622,7 @@ def _run_logistic_em(
     history, prev = [], -np.inf
     lam_bar = kap_bar = 1.0
     Sigma = np.eye(p)
+    it = -1        # bound even when max_iter == 0; n_iter is then 0
 
     for it in range(max_iter):
         a = _assemble_precision(blocks)
@@ -685,7 +723,7 @@ def fit_gaussian_eb_pooled(
     if n_pruned:
         a = _assemble_precision(blocks)
         H = M / sigma2 + np.diag(a)
-        c, low = cho_factor(H, lower=True)
+        c, low = _cho(H, "pooled Gaussian posterior precision")
         beta = cho_solve((c, low), Zty / sigma2)
         Sigma = cho_solve((c, low), Ieye)
         total_edf, edf = _total_edf(blocks, a, np.diag(Sigma))
@@ -698,18 +736,32 @@ def fit_gaussian_eb_pooled(
         rss = float(resid @ resid)
         sigma2 = max((rss + float(np.sum(Sigma * M))) / n, 1e-12)
 
+    cal_factor, cal_score = 1.0, None
+    loo_factor, loo_elpd = None, None
     if holdout_calibrate:
         cal_factor, cal_score = _holdout_calibrate_gaussian(
             Z, y, blocks, sigma2, frac=holdout_frac, seed=random_state
         )
     elif loo_calibrate:
-        beta, Sigma, cal_factor, cal_score = _loo_calibrate_gaussian(
+        beta, Sigma, loo_factor, loo_elpd = _loo_calibrate_gaussian(
             Z, y, blocks, sigma2, M=M
         )
+        # Active calibrator's factor also drives the final precision rescale.
+        cal_factor, cal_score = loo_factor, loo_elpd
 
+    # Final synchronized (A, sigma2, posterior). Holdout/LOO calibration only
+    # moves the precisions; leaving sigma2 at its pre-calibration value would
+    # understate observation noise after stronger shrinkage.
     a = _assemble_precision(blocks)
     H = M / sigma2 + np.diag(a)
-    c, low = cho_factor(H, lower=True)
+    c, low = _cho(H, "pooled Gaussian posterior precision")
+    beta = cho_solve((c, low), Zty / sigma2)
+    Sigma = cho_solve((c, low), Ieye)
+    resid = y - Z @ beta
+    rss = float(resid @ resid)
+    sigma2 = max((rss + float(np.sum(Sigma * M))) / n, 1e-12)
+    H = M / sigma2 + np.diag(a)
+    c, low = _cho(H, "pooled Gaussian posterior precision")
     beta = cho_solve((c, low), Zty / sigma2)
     Sigma = cho_solve((c, low), Ieye)
     resid = y - Z @ beta
@@ -720,6 +772,9 @@ def fit_gaussian_eb_pooled(
         - 0.5 * float(beta @ (a * beta)) + 0.5 * float(np.sum(np.log(a)))
         - 0.5 * logdetH
     )
+    # Record the post-prune / budget / calibration state so history[-1]
+    # matches the returned evidence_ (EM-only history stops earlier).
+    history_all.append(evidence)
     total_edf, edf = _total_edf(blocks, a, np.diag(Sigma))
 
     return dict(
@@ -727,7 +782,7 @@ def fit_gaussian_eb_pooled(
         history=np.array(history_all), edf=edf, n_iter=n_iter_total,
         total_edf=total_edf, pool_lam_bar=lam_bar, pool_kap_bar=kap_bar,
         edf_scale_factor=edf_factor, cal_scale_factor=cal_factor,
-        cal_score=cal_score, loo_scale_factor=cal_factor, loo_elpd=cal_score,
+        cal_score=cal_score, loo_scale_factor=loo_factor, loo_elpd=loo_elpd,
         a_floor=a_floor, edf_budget=budget, n_pruned=n_pruned,
     )
 
@@ -798,14 +853,17 @@ def fit_logistic_eb_pooled(
             Z, y, blocks, budget, beta
         )
 
+    cal_factor, cal_score = 1.0, None
+    loo_factor, loo_elpd = None, None
     if holdout_calibrate:
         beta, cal_factor, cal_score = _holdout_calibrate_logistic(
             Z, y, blocks, beta, frac=holdout_frac, seed=random_state
         )
     elif loo_calibrate:
-        beta, Sigma, cal_factor, cal_score = _loo_calibrate_logistic(
+        beta, Sigma, loo_factor, loo_elpd = _loo_calibrate_logistic(
             Z, y, blocks, beta
         )
+        cal_factor, cal_score = loo_factor, loo_elpd
 
     a = _assemble_precision(blocks)
     beta, Sigma, ll, logdetH = _map_logistic(Z, y, a, beta)
@@ -813,6 +871,9 @@ def fit_logistic_eb_pooled(
         ll - 0.5 * float(beta @ (a * beta))
         + 0.5 * float(np.sum(np.log(a))) - 0.5 * logdetH
     )
+    # Record the post-prune / budget / calibration state so history[-1]
+    # matches the returned evidence_.
+    history_all.append(evidence)
     total_edf, edf = _total_edf(blocks, a, np.diag(Sigma))
 
     return dict(
@@ -820,7 +881,7 @@ def fit_logistic_eb_pooled(
         history=np.array(history_all), edf=edf, n_iter=n_iter_total,
         total_edf=total_edf, pool_lam_bar=lam_bar, pool_kap_bar=kap_bar,
         edf_scale_factor=edf_factor, cal_scale_factor=cal_factor,
-        cal_score=cal_score, loo_scale_factor=cal_factor, loo_elpd=cal_score,
+        cal_score=cal_score, loo_scale_factor=loo_factor, loo_elpd=loo_elpd,
         a_floor=a_floor, edf_budget=budget, n_pruned=n_pruned,
     )
 
@@ -904,7 +965,9 @@ class _PooledMixin:
         self.pool_kap_bar_ = fit.get("pool_kap_bar")
         self.edf_scale_factor_ = fit.get("edf_scale_factor", 1.0)
         self.cal_scale_factor_ = fit.get("cal_scale_factor", 1.0)
-        self.loo_scale_factor_ = fit.get("loo_scale_factor", 1.0)
+        # Only populated when loo_calibrate=True; None under the default
+        # holdout calibrator (do not mirror cal_* into loo_*).
+        self.loo_scale_factor_ = fit.get("loo_scale_factor")
         self.cal_score_ = fit.get("cal_score")
         self.loo_elpd_ = fit.get("loo_elpd")
         self.a_floor_ = fit.get("a_floor", 0.0)
@@ -945,7 +1008,8 @@ class SRAERegressorPooled(_PooledMixin, SRAERegressor):
         Auto-dispatch only: features with at most this many distinct values
         receive a :class:`~srae.blocks.LinearBlock`. Prefer
         ``feature_types='factor'`` for nominal or non-monotone low-cardinality
-        effects; ``0`` disables the auto rule.
+        effects, which ``fit`` warns about and lists in ``needs_factor_``;
+        ``0`` disables the auto rule.
 
     feature_types : None, str, sequence of str, or dict, default=None
         Per-feature block choice. See :class:`~srae.SRAERegressor`.
@@ -957,10 +1021,12 @@ class SRAERegressorPooled(_PooledMixin, SRAERegressor):
         Maximum number of retained interaction surfaces.
 
     max_screen_pairs : int, default=40
-        Candidate pairs scored by full evidence.
+        Candidate pairs scored by full evidence; above this a tensor-surrogate
+        pre-filter ranks them. See :class:`~srae.SRAERegressor`.
 
     interaction_gain_threshold : float, default=4.0
-        Minimum evidence gain, in nats, to retain a pair.
+        Minimum evidence gain, in nats, to admit a pair. Pairs are admitted one
+        at a time with a refit between. See :class:`~srae.SRAERegressor`.
 
     max_iter : int, default=200
         Maximum EM iterations.
@@ -1048,10 +1114,19 @@ class SRAERegressorPooled(_PooledMixin, SRAERegressor):
         Global multiplier applied to meet the budget.
 
     cal_scale_factor_ : float
-        Global multiplier chosen by holdout calibration.
+        Global multiplier chosen by the active calibrator (holdout by
+        default, or LOO when ``loo_calibrate=True``).
 
     cal_score_ : float or None
-        Held-out log-likelihood at the selected multiplier.
+        Held-out log-likelihood at the selected multiplier (holdout path).
+
+    loo_scale_factor_ : float or None
+        Global multiplier from LOO calibration. ``None`` unless
+        ``loo_calibrate=True`` (not mirrored from holdout).
+
+    loo_elpd_ : float or None
+        Approximate LOO ELPD at the selected multiplier. ``None`` unless
+        ``loo_calibrate=True``.
 
     n_pruned_ : int
         Number of blocks pinned by soft pruning.
@@ -1102,12 +1177,14 @@ class SRAERegressorPooled(_PooledMixin, SRAERegressor):
 class SRAEClassifierPooled(_PooledMixin, SRAEClassifier):
     """SRAE classification with the pooled anti-overfitting stack.
 
-    Uses the same model family, prediction link, block constructors, and
-    screening algorithm and settings as :class:`~srae.SRAEClassifier`, but
-    estimates the block hyperparameters differently. Its changed main-effect
-    fit can change the residuals and therefore the selected interaction set.
-    See :class:`SRAERegressorPooled` for the five devices applied, and the
-    :ref:`User Guide <axis_regularization>` for the mathematics.
+    Uses the same model family, block constructors, and screening algorithm
+    and settings as :class:`~srae.SRAEClassifier`, but estimates the block
+    hyperparameters differently. Its changed main-effect fit can change the
+    residuals and therefore the selected interaction set. Multiclass
+    prediction falls back to ``normalized_ovr`` because the pooled stack has
+    no joint multinomial analogue. See :class:`SRAERegressorPooled` for the
+    five devices applied, and the :ref:`User Guide <axis_regularization>` for
+    the mathematics.
 
     Parameters
     ----------
@@ -1118,7 +1195,8 @@ class SRAEClassifierPooled(_PooledMixin, SRAEClassifier):
         Auto-dispatch only: features with at most this many distinct values
         receive a :class:`~srae.blocks.LinearBlock`. Prefer
         ``feature_types='factor'`` for nominal or non-monotone low-cardinality
-        effects; ``0`` disables the auto rule.
+        effects, which ``fit`` warns about and lists in ``needs_factor_``;
+        ``0`` disables the auto rule.
 
     feature_types : None, str, sequence of str, or dict, default=None
         Per-feature block choice. See :class:`~srae.SRAERegressor`.
@@ -1130,10 +1208,12 @@ class SRAEClassifierPooled(_PooledMixin, SRAEClassifier):
         Maximum number of retained interaction surfaces.
 
     max_screen_pairs : int, default=40
-        Candidate pairs scored by full evidence.
+        Candidate pairs scored by full evidence; above this a tensor-surrogate
+        pre-filter ranks them. See :class:`~srae.SRAERegressor`.
 
     interaction_gain_threshold : float, default=4.0
-        Minimum evidence gain, in nats, to retain a pair.
+        Minimum evidence gain, in nats, to admit a pair. Pairs are admitted one
+        at a time with a refit between. See :class:`~srae.SRAERegressor`.
 
     max_iter : int, default=200
         Maximum outer iterations; internally capped at 100 for the logistic
@@ -1178,8 +1258,10 @@ class SRAEClassifierPooled(_PooledMixin, SRAEClassifier):
         Choose a final global precision multiplier by maximizing held-out
         log predictive density on an internal class-stratified split. The score
         uses moderated binary probabilities. For multiclass, calibration runs
-        separately inside each one-vs-rest sub-model; the parent prediction
-        link then couples the resulting logits through a softmax.
+        separately inside each one-vs-rest sub-model; the parent prediction link
+        then moderates each head and normalizes the row. The pooled stack has no
+        joint multinomial analogue, so it does not take the joint route the base
+        :class:`~srae.SRAEClassifier` uses by default.
 
         .. warning::
 
@@ -1253,16 +1335,27 @@ class SRAEClassifierPooled(_PooledMixin, SRAEClassifier):
 
         self._set_sklearn_fit_attrs(X)
         Xa = self._coerce(X)
-        y = np.asarray(y).ravel()
-        self.classes_ = np.unique(y)
+        y, classes = self._coerce_classification_y(y)
+        if Xa.shape[0] != y.shape[0]:
+            raise ValueError(
+                f"X and y have incompatible lengths: {Xa.shape[0]} vs {y.shape[0]}"
+            )
+        self.classes_ = classes
         if len(self.classes_) < 2:
             raise ValueError("need at least 2 classes")
+        # No joint multinomial analogue on the pooled path.
+        self._joint_ = None
+        self.joint_ = None
         if len(self.classes_) == 2:
             self.estimators_ = None
             y01 = (y == self.classes_[1]).astype(float)
             _BaseSRAE.fit(self, X, y01)
             return self
 
+        for attr in ("beta_", "Sigma_", "evidence_history_", "edf_",
+                     "n_iter_", "at_boundary_"):
+            if hasattr(self, attr):
+                delattr(self, attr)
         self.estimators_ = []
         for c in self.classes_:
             est = SRAEClassifierPooled(
@@ -1286,6 +1379,10 @@ class SRAEClassifierPooled(_PooledMixin, SRAEClassifier):
             for c, est in zip(self.classes_, self.estimators_)
             for info in est.interactions_
         ]
+        self.needs_factor_ = self._needs_factor_from_heads()
+        kinds = self._kinds_from_heads()
+        if kinds is not None:
+            self.feature_kinds_ = kinds
         self.evidence_ = float(sum(e.evidence_ for e in self.estimators_))
         self.total_edf_ = float(
             sum(getattr(e, "total_edf_", 0.0) or 0.0 for e in self.estimators_)
@@ -1293,5 +1390,9 @@ class SRAEClassifierPooled(_PooledMixin, SRAEClassifier):
         self.cal_scale_factor_ = float(np.mean([
             getattr(e, "cal_scale_factor_", 1.0) or 1.0 for e in self.estimators_
         ]))
-        self.loo_scale_factor_ = self.cal_scale_factor_
+        loo_vals = [getattr(e, "loo_scale_factor_", None) for e in self.estimators_]
+        self.loo_scale_factor_ = (
+            float(np.mean(loo_vals)) if all(v is not None for v in loo_vals)
+            else None
+        )
         return self

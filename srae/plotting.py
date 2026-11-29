@@ -85,7 +85,7 @@ def plot_shape_functions(model, features=None, ncols=3, level=0.95,
     return fig
 
 
-def plot_interaction(model, pair_index=0, n_grid=60):
+def plot_interaction(model, pair_index=0, n_grid=60, cls=None):
     """Heatmap of one purified pairwise interaction surface.
 
     Tensor blocks are residualized against their represented marginal and
@@ -101,10 +101,19 @@ def plot_interaction(model, pair_index=0, n_grid=60):
 
     pair_index : int, default=0
         **Integer index into** ``model.interactions_``, not the dictionary
-        stored there. Entries are ordered by screening gain.
+        stored there. Entries are in admission order (the gain recorded on
+        each entry is from the round that admitted it).
 
     n_grid : int, default=60
         Resolution per axis of the evaluation grid.
+
+    cls : object, default=None
+        Class label selecting which one-vs-rest sub-model to draw. Required for
+        multiclass models, ignored for binary ones -- matching
+        :meth:`~srae.SRAEClassifier.shape_function`. A multiclass parent holds
+        the union of the pairs its heads admitted, but no ``beta_`` of its own
+        (those are documented as binary-only) and no training range, so the
+        surface only exists per head.
 
     Returns
     -------
@@ -117,11 +126,24 @@ def plot_interaction(model, pair_index=0, n_grid=60):
         If ``pair_index`` is out of range, in particular when
         ``interactions_`` is empty.
 
+    ValueError
+        If the model is multiclass and ``cls`` is not given.
+
     Examples
     --------
     >>> fig = plot_interaction(model, 0)             # doctest: +SKIP
     """
     from .blocks import TensorBlock
+
+    if getattr(model, "_is_multiclass", False):
+        if cls is None:
+            raise ValueError(
+                "multiclass model: pass cls=<class label> to choose which "
+                "one-vs-rest sub-model to draw "
+                f"(classes_ = {list(model.classes_)})"
+            )
+        k = list(model.classes_).index(cls)
+        return plot_interaction(model.estimators_[k], pair_index, n_grid)
 
     info = model.interactions_[pair_index]
     j, k = info["pair"]
@@ -131,26 +153,70 @@ def plot_interaction(model, pair_index=0, n_grid=60):
         if isinstance(b, TensorBlock) and b.pair == (j, k):
             tb, spec = b, s
             break
-    gx = np.linspace(model._xmin[j], model._xmax[j], n_grid)
-    gy = np.linspace(model._xmin[k], model._xmax[k], n_grid)
+    if tb is None or spec is None:
+        raise IndexError(
+            f"no tensor block found for interactions_[{pair_index}] "
+            f"(pair={info['pair']!r})"
+        )
+
+    # Match shape_function: factor sides are discrete levels, not a dense
+    # linspace. A linspace hits unseen codes, the tensor zeros those rows, and
+    # the heatmap collapses to blank stripes with a RuntimeWarning.
+    gx = _interaction_axis_grid(model, tb, j, 0, n_grid)
+    gy = _interaction_axis_grid(model, tb, k, 1, n_grid)
     GX, GY = np.meshgrid(gx, gy)
     Xg = np.zeros((GX.size, len(model.feature_names_)))
     # midpoints for other features (purified surface is invariant to them)
     Xg[:] = (model._xmin + model._xmax) / 2
+    # Factor "other" features need a real training level, not a numeric
+    # midpoint that may match no category code.
+    from .blocks import FactorBlock as _FactorBlock
+    for i in range(len(model.feature_names_)):
+        if i in (j, k):
+            continue
+        try:
+            fspec = model._spec_of_feature(i)
+        except KeyError:
+            continue
+        fblk = model.blocks_[model.specs_.index(fspec)]
+        if isinstance(fblk, _FactorBlock):
+            Xg[:, i] = float(fblk.levels_[len(fblk.levels_) // 2])
     Xg[:, j] = GX.ravel()
     Xg[:, k] = GY.ravel()
     Zg = model._design(Xg)
     surf = (Zg[:, spec.sl] @ model.beta_[spec.sl]).reshape(GX.shape)
 
     fig, ax = plt.subplots(figsize=(4.6, 3.6))
-    m = ax.pcolormesh(GX, GY, surf, shading="auto", cmap="RdBu_r",
+    # Discrete factor axes: mark cell centers rather than inventing a continuum.
+    shading = "nearest" if (len(gx) < n_grid or len(gy) < n_grid) else "auto"
+    m = ax.pcolormesh(GX, GY, surf, shading=shading, cmap="RdBu_r",
                       vmin=-np.abs(surf).max(), vmax=np.abs(surf).max())
     fig.colorbar(m, ax=ax, label=f"f({info['name']})")
     ax.set_xlabel(model.feature_names_[j])
     ax.set_ylabel(model.feature_names_[k])
     ax.set_title(f"Learned interaction {info['name']}", fontsize=11)
+    if len(gx) < n_grid:
+        ax.set_xticks(gx)
+    if len(gy) < n_grid:
+        ax.set_yticks(gy)
     fig.tight_layout()
     return fig
+
+
+def _interaction_axis_grid(model, tensor_block, feature_index, side, n_grid):
+    """Evaluation coordinates for one side of an interaction surface.
+
+    Continuous sides use a linspace over the training range. Factor sides use
+    the fitted level codes -- the only points where the indicator marginal is
+    defined.
+    """
+    levels = None
+    if getattr(tensor_block, "levels", None) is not None:
+        levels = tensor_block.levels[side]
+    if levels is not None:
+        return np.asarray(levels, dtype=float)
+    return np.linspace(model._xmin[feature_index], model._xmax[feature_index],
+                       n_grid)
 
 
 def plot_evidence(model):

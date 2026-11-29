@@ -19,6 +19,8 @@ marginal-likelihood (evidence) objective.
 
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 from scipy.interpolate import BSpline
 from scipy.linalg import eigh
@@ -244,6 +246,39 @@ def _tensor_roughness_penalty(parts_j, parts_k):
     return 0.5 * (Om + Om.T)
 
 
+def _spline_roughness_basis(t, degree):
+    """Diagonalize integral roughness without guessing its null-space rank.
+
+    Squaring the derivative operator to form Omega loses small positive
+    eigenvalues on skewed knot grids. Remove the *known* affine null space
+    first, then take an SVD of a square root of Omega. This avoids squaring
+    the condition number and never labels curvature as a
+    null-space effect just because another direction is much rougher.
+    """
+    # A domain rescaling changes the whole penalty by one scalar, absorbed
+    # by lambda. Normalizing before differentiation also avoids units-driven
+    # overflow/underflow in the derivative operator.
+    tn = (t - t[0]) / (t[-1] - t[0])
+    n_basis = len(t) - degree - 1
+    # B-splines represent x exactly with their Greville abscissae as
+    # coefficients. Together with the partition of unity this specifies the
+    # two-dimensional affine null space without any eigenvalue threshold.
+    greville = np.array([tn[j + 1:j + degree + 1].mean() for j in range(n_basis)])
+    affine = np.column_stack([np.ones(n_basis), greville - greville.mean()])
+    Q, _ = np.linalg.qr(affine, mode="complete")
+    complement = Q[:, 2:]
+    D, td, kd = _derivative_coef_operator(tn, degree, 2)
+    L = np.linalg.cholesky(_bspline_gram(td, kd))
+    root = L.T @ D @ complement
+    _, singular, Vt = np.linalg.svd(root, full_matrices=False)
+    # Normalize before squaring; preserve every positive curvature mode.
+    s = (singular[::-1] / singular[0]) ** 2
+    if not np.all(np.isfinite(s) & (s > 0)):
+        raise ValueError("spline knot grid is too ill-conditioned to resolve its roughness penalty")
+    U_pen = complement @ Vt[::-1].T
+    return np.concatenate([s, np.zeros(2)]), np.column_stack([U_pen, Q[:, :2]])
+
+
 class SplineBlock:
     """Cubic penalized-spline block for one continuous feature.
 
@@ -302,24 +337,16 @@ class SplineBlock:
         B = _bspline_design(x, self.t_, k)
         self.col_mean_ = B.mean(axis=0)
         Bc = B - self.col_mean_
-        S = self._penalty_matrix(B.shape[1])
-
-        s, U = eigh(S)
-        s = np.clip(s, 0.0, None)
-        # Normalize the penalty scale. The roughness penalty carries units of
-        # x^-3, so the same feature expressed in millimetres rather than metres
-        # shifts every eigenvalue by 1e9. Left alone that strands the EM update
-        # for lambda_j -- which starts at 1 -- in a degenerate fixed point: once
-        # the prior dominates completely the posterior equals the prior, the
-        # update returns lambda_j unchanged, and the component collapses to its
-        # null space regardless of the data. Rescaling is a reparameterization
-        # of lambda_j alone; the relative eigenvalues carry the roughness
-        # weighting and are untouched, so the induced prior family, the fit and
-        # the evidence are unchanged, while invariance to the units of x is
-        # restored exactly.
-        if s.size and s.max() > 0:
-            s = s / s.max()
-        s[s < 1e-10] = 0.0
+        if getattr(self, "penalty", "integral") == "integral" and k >= 2:
+            s, U = _spline_roughness_basis(self.t_, k)
+        else:
+            # Keep the legacy difference-penalty reproduction path and the
+            # degree < 2 zero-second-derivative convention unchanged.
+            s, U = eigh(self._penalty_matrix(B.shape[1]))
+            s = np.clip(s, 0.0, None)
+            if s.size and s.max() > 0:
+                s = s / s.max()
+            s[s < 1e-10] = 0.0
 
         # Canonicalize the penalty null space before it reaches the design.
         #
@@ -396,53 +423,101 @@ class LinearBlock:
 
 
 class FactorBlock:
-    """Nominal factor via drop-one dummy coding with a shared ARD prior.
+    """Nominal factor via orthonormal contrasts and a shared ARD prior.
 
-    Training levels are the sorted unique values of the feature. The last
-    level is the reference (all free dummies zero before centering). The
-    remaining :math:`K-1` columns are mean-centered and scaled to unit RMS so
-    the shared null-space precision :math:`\\kappa_j` is well conditioned.
+    Training levels are the sorted unique values of the feature.  The full
+    indicator matrix is projected onto a :math:`K-1` dimensional orthonormal
+    contrast space, then mean-centered and scaled by one *common* RMS.  The
+    common scale is important: individual dummy scaling, or choosing a
+    drop-one reference category, makes an isotropic coefficient prior depend
+    on which numeric label happens to be the reference.  Here a relabelling
+    only rotates the contrast coordinates, while their shared null-space ARD
+    precision :math:`\\kappa_j` is rotationally invariant.
+
     Every direction is unpenalized for roughness (:math:`s_i = 0`); shrinkage
-    is pure ARD on the factor as a whole.
+    is pure ARD on the factor as a whole.  The block can therefore represent
+    arbitrary level means without treating any level as special.
 
     Use this for unordered categorical codes and for low-cardinality features
     whose effect is not linear in the codes (e.g. a U-shape on three levels).
-    Values not seen at fit time are mapped to the reference coding (all free
-    dummies zero before centering).
+    For backwards compatibility, values not seen at fit time are mapped to
+    the last sorted training level.  This fallback affects only extrapolation;
+    it is not used to construct the fitted basis or prior.
+
+    Non-finite values are rejected rather than coded. ``==`` is false for NaN,
+    so a missing value would otherwise match no indicator and land silently on
+    the fallback reference level -- an imputation, and the one imputation the
+    caller is least likely to have chosen.
     """
 
     kind = "factor"
 
+    @staticmethod
+    def _check_finite(x, where):
+        bad = ~np.isfinite(x)
+        if bad.any():
+            raise ValueError(
+                f"FactorBlock received {int(bad.sum())} non-finite value(s) "
+                f"at {where}. NaN is not a category: '==' is false for it, so "
+                f"it would be coded as the reference level rather than flagged. "
+                f"Impute or drop these rows first."
+            )
+
     def fit(self, x):
         x = np.asarray(x, dtype=float).ravel()
-        finite = x[~np.isnan(x)] if np.isnan(x).any() else x
-        levels = np.unique(finite)
+        self._check_finite(x, "fit")
+        levels = np.unique(x)
         if len(levels) < 2:
             raise ValueError(
                 "FactorBlock requires at least 2 distinct levels; "
                 f"got {len(levels)}"
             )
         self.levels_ = levels
-        # Drop the last (sorted) level as the reference category.
-        self.free_levels_ = levels[:-1]
-        D = self._raw_dummies(x)
+        # Retain the historical unseen-level fallback without letting a
+        # reference category determine the observed-data parameterization.
+        self.reference_level_ = levels[-1]
+        self.contrasts_ = self._helmert_contrasts(len(levels))
+        D = self._raw_indicators(x)
         self.col_mean_ = D.mean(axis=0)
-        Dc = D - self.col_mean_
-        scale = Dc.std(axis=0)
-        scale[scale < 1e-12] = 1.0
-        self.scale_ = scale
-        self.s_ = np.zeros(len(self.free_levels_))
-        return Dc / scale
+        Z = (D - self.col_mean_) @ self.contrasts_
 
-    def _raw_dummies(self, x):
+        # A single factor-wide scale preserves rotations of the contrast
+        # coordinates.  Per-column standardization would break that symmetry
+        # for unbalanced levels and reintroduce reference-label dependence.
+        scale = float(np.sqrt(np.mean(Z**2)))
+        self.scale_ = scale if scale > 1e-12 else 1.0
+        self.s_ = np.zeros(self.contrasts_.shape[1])
+        return Z / self.scale_
+
+    @staticmethod
+    def _helmert_contrasts(n_levels):
+        """Orthonormal basis for level effects whose unweighted sum is zero.
+
+        Any permutation of the levels maps this subspace to itself by an
+        orthogonal rotation.  Coupled with the shared ARD precision, that is
+        what makes the induced prior on fitted level effects invariant to a
+        one-to-one relabelling of numeric category codes.
+        """
+        Q = np.zeros((n_levels, n_levels - 1))
+        for j in range(n_levels - 1):
+            denom = np.sqrt((j + 1) * (j + 2))
+            Q[: j + 1, j] = 1.0 / denom
+            Q[j + 1, j] = -(j + 1) / denom
+        return Q
+
+    def _raw_indicators(self, x):
         x = np.asarray(x, dtype=float).ravel()
-        free = self.free_levels_
-        return (x[:, None] == free[None, :]).astype(float)
+        D = (x[:, None] == self.levels_[None, :]).astype(float)
+        unseen = ~D.any(axis=1)
+        if unseen.any():
+            D[unseen, -1] = 1.0
+        return D
 
     def transform(self, x):
         x = np.asarray(x, dtype=float)
-        D = self._raw_dummies(x)
-        return (D - self.col_mean_) / self.scale_
+        self._check_finite(x, "transform")
+        D = self._raw_indicators(x)
+        return ((D - self.col_mean_) @ self.contrasts_) / self.scale_
 
 
 class TensorBlock:
@@ -616,6 +691,35 @@ class TensorBlock:
         T = np.einsum("ij,ik->ijk", Bj, Bk).reshape(len(Bj), -1)
         P = self._purify_design(Bj, Bk, main_design)
         Tp = T - P @ self.purify_coef_
+
+        # A factor level not seen at fit time matches no indicator, so its
+        # marginal row is all zeros and the tensor row ``T`` is structurally
+        # zero: the block has no basis function covering that level at all.
+        # The purification correction is not zero there, though -- ``P`` still
+        # carries the intercept and the parent main-effect columns -- so
+        # ``T - P @ coef`` would hand back a nonzero surface built entirely out
+        # of the correction term.  Purification exists to *remove* main-effect
+        # content from a real tensor row; applied to a structurally absent one
+        # it manufactures an interaction instead.  Measured on a 3-level factor
+        # crossed with a continuous feature, an unseen level picked up a tensor
+        # contribution of about +5 on a response of order 1.
+        #
+        # The main effect maps such a row to the reference coding, which is the
+        # documented contract; zero is the interaction that matches it.
+        unseen = np.zeros(len(Tp), dtype=bool)
+        for B, lv in ((Bj, self.levels[0]), (Bk, self.levels[1])):
+            if lv is not None:
+                unseen |= ~B.any(axis=1)
+        if unseen.any():
+            Tp[unseen] = 0.0
+            warnings.warn(
+                f"{int(unseen.sum())} row(s) carry a factor level not seen at "
+                f"fit time in the {self.pair} interaction; their interaction "
+                f"contribution is set to zero and the main effect falls back to "
+                f"the reference level.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
         return (Tp @ self.U_) / self.scale_
 
 

@@ -13,8 +13,9 @@ f(x) = beta_0 + sum_j f_j(x_j) + sum_(j,k) f_jk(x_j, x_k)
   ``at_boundary_`` on each fitted response; read their precisions as
   "pruned", not as estimates. Multiclass parent classifiers keep these
   per-response diagnostics on their one-vs-rest ``estimators_``.
-* No hyperparameter search: all regularization strengths are latent variables
-  with closed-form EM updates; interactions are discovered automatically by
+* No cross-validated hyperparameter grid: Gaussian regularization strengths
+  use closed-form EM updates and binary logistic strengths directly optimize
+  the Laplace objective; interactions are discovered automatically by
   evidence-gain screening.
 * Transparency: main effects are plottable 1-D functions with pointwise
   posterior credible bands, while interactions are plottable 2-D mean
@@ -24,6 +25,8 @@ f(x) = beta_0 + sum_j f_j(x_j) + sum_(j,k) f_jk(x_j, x_k)
 
 from __future__ import annotations
 
+import os
+import pathlib
 import warnings
 
 import numpy as np
@@ -37,7 +40,8 @@ from .blocks import (
     normalize_feature_type,
 )
 from .inference import (BlockSpec, fit_gaussian_eb, fit_logistic_eb,
-                        fit_multinomial_eb, _sigmoid)
+                        fit_multinomial_eb, screen_logistic_laplace, _sigmoid,
+                        _gaussian_null_log_evidence)
 
 # Main-effect blocks that own a single input column (not intercept / tensor).
 _MAIN_BLOCKS = (SplineBlock, LinearBlock, FactorBlock)
@@ -53,8 +57,18 @@ _MAIN_BLOCKS = (SplineBlock, LinearBlock, FactorBlock)
 #: the OOM reaper. Raise it only if you have measured the fit you want.
 _MAX_JOINT_DIM = 4000
 
+#: Monte Carlo draws for joint multiclass ``predict_proba``. Softmax is
+#: nonlinear, so a single common shrinkage of the mean logits by average
+#: contrast variance is not the Laplace posterior predictive; averaging
+#: softmaxed draws from ``N(beta, Sigma)`` is.
+_JOINT_MC_DRAWS = 1024
+_JOINT_MC_SEED = 0
+
 try:
     from sklearn.base import BaseEstimator, ClassifierMixin, RegressorMixin
+    from sklearn.exceptions import DataConversionWarning
+    from sklearn.utils.multiclass import (check_classification_targets,
+                                          type_of_target)
 except ImportError as _exc:  # pragma: no cover - exercised only without sklearn
     raise ImportError(
         "SRAE estimators require scikit-learn for sklearn-compatible "
@@ -68,12 +82,11 @@ __all__ = ["SRAERegressor", "SRAEClassifier"]
 class _InterceptSpec(BlockSpec):
     """Fixed, essentially-flat prior on the intercept; excluded from EM."""
 
+    updates_hypers = False
+
     def __init__(self, sl):
         super().__init__("(intercept)", sl, np.array([0.0]))
         self.kap = 1e-6
-
-    def em_update(self, beta_b, diagSigma_b):  # noqa: D401 - intentional no-op
-        pass
 
 
 class _BaseSRAE(BaseEstimator):
@@ -112,10 +125,290 @@ class _BaseSRAE(BaseEstimator):
         self.verbose = verbose
 
     # ---------------------------------------------------------------- utils
+    def _reject_sparse(self, X):
+        """Refuse sparse input before ``np.asarray`` turns it into a 0-d object.
+
+        Called from both entry points: ``_set_sklearn_fit_attrs`` runs first and
+        would otherwise report the useless ``shape ()`` that ``np.asarray`` of a
+        sparse matrix produces.
+        """
+        if hasattr(X, "toarray") and hasattr(X, "tocsr"):
+            raise ValueError(
+                f"{type(self).__name__} does not accept sparse input; every "
+                f"basis block densifies its column anyway. Pass a dense array, "
+                f"e.g. X.toarray()."
+            )
+
     def _coerce(self, X):
+        """Dense, finite, 2-d float array -- or a ``ValueError`` that says why.
+
+        ``X`` must be dense, numeric and finite; that is the documented
+        contract, and this is where it is enforced.  Without the check the
+        violations surface much later and much less legibly: a sparse matrix
+        becomes a 0-d object array and is reported as ``shape ()``, and a NaN
+        or infinity travels as far as a Cholesky before scipy raises "Array
+        must not contain infs or nans" -- naming neither the column nor even
+        which of the two it found.  A numerical failure and a contract
+        violation should not look alike.
+        """
+        self._reject_sparse(X)
         if hasattr(X, "values"):
             X = X.values
-        return np.asarray(X, dtype=float)
+        X = np.asarray(X, dtype=float)
+        if X.ndim != 2:
+            raise ValueError(
+                f"Expected 2D feature matrix, got shape {X.shape}"
+            )
+        bad = ~np.isfinite(X)
+        if bad.any():
+            cols = np.flatnonzero(bad.any(axis=0))
+            kind = ("NaN" if np.isnan(X[bad]).all()
+                    else "infinity" if not np.isnan(X[bad]).any()
+                    else "NaN and infinity")
+            shown = ", ".join(str(int(c)) for c in cols[:5])
+            more = "" if len(cols) <= 5 else f" (and {len(cols) - 5} more)"
+            raise ValueError(
+                f"X contains {kind} in column(s) {shown}{more}. Missing values "
+                f"are the caller's responsibility: impute or drop them before "
+                f"fitting."
+            )
+        return X
+
+    #: Package directory, used to attribute prediction-time warnings to the
+    #: caller's own line rather than to whichever srae frame happened to reach
+    #: the check. Multiclass parents delegate through several internal hops, so
+    #: no fixed ``stacklevel`` is right for every path.
+    _PKG_PREFIX = str(pathlib.Path(__file__).parent) + os.sep
+
+    @classmethod
+    def _warn_at_caller(cls, msg):
+        warnings.warn(msg, UserWarning,
+                      skip_file_prefixes=(cls._PKG_PREFIX,))
+
+    @staticmethod
+    def _feature_names_of(X):
+        """Column names carried by ``X``, or ``None`` if it carries none."""
+        if hasattr(X, "columns"):
+            return np.asarray([str(c) for c in X.columns], dtype=object)
+        return None
+
+    def _coerce_predict(self, X):
+        """Coerce ``X`` for prediction, checking it against the fitted design.
+
+        Every block indexes its column by fit-time *position*. A frame whose
+        columns are merely reordered therefore predicts from the wrong features
+        with no error at all -- each shape function silently evaluated on
+        someone else's column. That is the one failure mode here that corrupts
+        results rather than raising, so it is checked rather than documented:
+        on a three-feature frame a reordering moved predictions by 12 units and
+        class probabilities by 0.997.
+
+        Follows sklearn's semantics, since these estimators advertise sklearn
+        compatibility: a name mismatch raises, and a mismatch in whether names
+        are present at all warns.
+        """
+        names = self._feature_names_of(X)
+        Xa = self._coerce(X)
+        n_in = getattr(self, "n_features_in_", None)
+        if n_in is not None and Xa.shape[1] != n_in:
+            raise ValueError(
+                f"X has {Xa.shape[1]} features, but {type(self).__name__} is "
+                f"expecting {n_in} features as input."
+            )
+        fitted = getattr(self, "feature_names_in_", None)
+        if fitted is not None and names is not None:
+            if len(names) != len(fitted) or bool((names != fitted).any()):
+                fset, nset = set(fitted.tolist()), set(names.tolist())
+                missing = [n for n in fitted.tolist() if n not in nset]
+                unexpected = [n for n in names.tolist() if n not in fset]
+                if missing or unexpected:
+                    detail = (f"missing from X: {missing}; "
+                              f"not seen during fit: {unexpected}")
+                else:
+                    detail = (
+                        f"the same names in a different order -- got "
+                        f"{names.tolist()}, fitted on {fitted.tolist()}. "
+                        f"Reorder with X[list(model.feature_names_in_)]."
+                    )
+                raise ValueError(
+                    f"The feature names should match those that were passed "
+                    f"during fit: {detail}"
+                )
+        elif fitted is not None and names is None:
+            self._warn_at_caller(
+                f"X does not have valid feature names, but "
+                f"{type(self).__name__} was fitted with feature names")
+        elif fitted is None and names is not None:
+            self._warn_at_caller(
+                f"X has feature names, but {type(self).__name__} was fitted "
+                f"without feature names")
+        return Xa
+
+    def _coerce_y(self, y):
+        """Finite 1-d float target.
+
+        A column vector is accepted with sklearn's ``DataConversionWarning``,
+        since that is what ``ravel`` was silently doing; anything genuinely
+        two-dimensional is an error rather than a reshape, because raveling a
+        multi-output target would interleave its columns into nonsense.
+        """
+        y = np.asarray(y, dtype=float)
+        if y.ndim == 2:
+            if y.shape[1] != 1:
+                raise ValueError(
+                    f"y has shape {y.shape}; this estimator is single-output. "
+                    f"Fit one model per column."
+                )
+            warnings.warn(
+                "A column-vector y was passed when a 1d array was expected. "
+                "Please change the shape of y to (n_samples,), for example "
+                "using ravel().",
+                DataConversionWarning,
+                stacklevel=3,
+            )
+        elif y.ndim > 2:
+            raise ValueError(f"y has shape {y.shape}; expected 1d.")
+        y = y.ravel()
+        if not np.isfinite(y).all():
+            raise ValueError(
+                "y contains NaN or infinity. Impute or drop those rows before "
+                "fitting."
+            )
+        return y
+
+    @staticmethod
+    def _invalid_class_label_kind(value):
+        """Return the kind of a missing/non-finite class label, if any.
+
+        ``np.isfinite`` deliberately does not accept arbitrary object labels
+        such as strings, so classification targets cannot use the regression
+        target coercion above.  Check scalar labels one by one instead: that
+        retains ordinary string / integer categories while still catching NaN
+        hidden in an object array (and pandas' ``NA`` / ``NaT`` sentinels).
+        """
+        if value is None or value is np.ma.masked:
+            return "missing"
+
+        # pandas is optional at runtime.  If a pandas scalar reached here it
+        # is necessarily installed, and ``isna`` covers ``pd.NA`` and
+        # ``pd.NaT`` whose truth values are otherwise intentionally ambiguous.
+        if type(value).__module__.startswith("pandas."):
+            try:
+                import pandas as pd
+
+                if bool(pd.isna(value)):
+                    return "NaN"
+            except (ImportError, TypeError, ValueError):
+                pass
+
+        try:
+            finite = np.isfinite(value)
+            if np.ndim(finite) == 0 and not bool(finite):
+                try:
+                    if bool(np.isnat(value)):
+                        return "NaT"
+                except (TypeError, ValueError):
+                    pass
+                try:
+                    if bool(np.isnan(value)):
+                        return "NaN"
+                except (TypeError, ValueError):
+                    pass
+                return "infinity"
+        except (TypeError, ValueError):
+            pass
+
+        # Decimal and a few numeric scalar types expose this method but are
+        # not understood by np.isfinite.
+        is_finite = getattr(value, "is_finite", None)
+        if callable(is_finite):
+            try:
+                if not bool(is_finite()):
+                    is_nan = getattr(value, "is_nan", None)
+                    return "NaN" if callable(is_nan) and is_nan() else "infinity"
+            except (TypeError, ValueError):
+                pass
+
+        # Last-resort NaN detection for object scalar implementations.  Do not
+        # coerce its result: pandas.NA, for example, intentionally refuses
+        # boolean conversion and was handled above.
+        try:
+            unequal_self = value != value
+            if np.ndim(unequal_self) == 0 and bool(unequal_self):
+                return "NaN"
+        except (TypeError, ValueError):
+            pass
+        return None
+
+    def _coerce_classification_y(self, y):
+        """Validate a single-output, finite, discrete classification target.
+
+        The classifier used to ravel and uniquify arbitrary arrays.  In
+        particular, NaN became a nominal class even though ``y == np.nan`` is
+        always false, and a continuous target created one OvR head per value.
+        Match scikit-learn's target taxonomy while keeping the package's
+        single-output and column-vector conventions explicit.
+        """
+        if np.ma.isMaskedArray(y) and np.any(np.ma.getmaskarray(y)):
+            raise ValueError(
+                "y contains missing values. Class labels must be finite and "
+                "non-missing."
+            )
+        try:
+            y = np.asarray(y)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                "y must be a one-dimensional array of discrete class labels."
+            ) from exc
+        if y.ndim == 0:
+            raise ValueError(f"y has shape {y.shape}; expected 1d.")
+        if y.ndim == 2:
+            if y.shape[1] != 1:
+                raise ValueError(
+                    f"y has shape {y.shape}; this estimator is single-output. "
+                    "Fit one model per column."
+                )
+            warnings.warn(
+                "A column-vector y was passed when a 1d array was expected. "
+                "Please change the shape of y to (n_samples,), for example "
+                "using ravel().",
+                DataConversionWarning,
+                stacklevel=3,
+            )
+        elif y.ndim > 2:
+            raise ValueError(f"y has shape {y.shape}; expected 1d.")
+        y = y.ravel()
+
+        invalid = [self._invalid_class_label_kind(v) for v in y]
+        invalid = [kind for kind in invalid if kind is not None]
+        if invalid:
+            kinds = set(invalid)
+            if kinds == {"NaN"}:
+                detail = "NaN"
+            elif kinds == {"NaT"}:
+                detail = "NaT"
+            elif kinds == {"infinity"}:
+                detail = "infinity"
+            else:
+                detail = "missing or non-finite values"
+            raise ValueError(
+                f"y contains {detail}. Class labels must be finite and "
+                "non-missing."
+            )
+
+        try:
+            check_classification_targets(y)
+            target_kind = type_of_target(y)
+        except (TypeError, ValueError) as exc:
+            # Keep scikit-learn's familiar continuous/unknown-target error.
+            raise ValueError(str(exc)) from exc
+        if target_kind not in ("binary", "multiclass"):
+            raise ValueError(
+                f"Unsupported target type: {target_kind}. "
+                "This estimator accepts one-dimensional binary or multiclass "
+                "targets only."
+            )
+        return y, np.unique(y)
 
     def _resolve_names(self, X, p):
         """Fitted component labels: explicit param > DataFrame columns > x0..xp.
@@ -123,7 +416,9 @@ class _BaseSRAE(BaseEstimator):
         Written to ``feature_names_``, never back to the ``feature_names``
         constructor parameter -- sklearn requires ``fit`` to leave parameters
         untouched, and latching the first dataset's columns there silently
-        mislabels every later refit.
+        mislabels every later refit.  Labels are also internal component keys:
+        they must remain unambiguous after their documented conversion to
+        strings, including for generated interaction labels.
         """
         if self.feature_names is not None:
             labels = [str(n) for n in self.feature_names]
@@ -135,6 +430,51 @@ class _BaseSRAE(BaseEstimator):
             raise ValueError(
                 f"feature_names has {len(labels)} entries but X has {p} columns"
             )
+        counts = {}
+        for name in labels:
+            counts[name] = counts.get(name, 0) + 1
+        duplicates = sorted(name for name, count in counts.items() if count > 1)
+        if duplicates:
+            raise ValueError(
+                "feature names must be unique after conversion to strings; "
+                f"duplicate label(s): {duplicates}."
+            )
+        if "(intercept)" in labels:
+            raise ValueError(
+                "feature name '(intercept)' is reserved for the fitted "
+                "intercept component."
+            )
+
+        # ``BlockSpec.name`` is intentionally user-facing (it keys reports and
+        # EDF diagnostics), so a main-effect label cannot collide with a
+        # generated pair label.  Rejecting the ambiguity at fit time is safer
+        # than silently overwriting a dictionary entry or selecting the wrong
+        # component by name.  The check is needed only when pair screening can
+        # create those labels.
+        if self.interactions in ("auto", True):
+            pair_labels = [
+                f"{labels[j]}*{labels[k]}"
+                for j in range(p) for k in range(j + 1, p)
+            ]
+            pair_counts = {}
+            for name in pair_labels:
+                pair_counts[name] = pair_counts.get(name, 0) + 1
+            pair_duplicates = sorted(
+                name for name, count in pair_counts.items() if count > 1
+            )
+            main_collisions = sorted(set(labels).intersection(pair_labels))
+            if pair_duplicates or main_collisions:
+                detail = []
+                if pair_duplicates:
+                    detail.append(f"ambiguous interaction label(s): {pair_duplicates}")
+                if main_collisions:
+                    detail.append(
+                        f"interaction label(s) colliding with a feature: {main_collisions}"
+                    )
+                raise ValueError(
+                    "feature names produce ambiguous component labels; "
+                    + "; ".join(detail) + "."
+                )
         self.feature_names_ = labels
         return labels
 
@@ -144,15 +484,23 @@ class _BaseSRAE(BaseEstimator):
 
         Idempotent: safe to call twice with the same ``X`` within one ``fit``.
         """
+        self._reject_sparse(X)
         X_arr = np.asarray(X)
         if X_arr.ndim != 2:
             raise ValueError(f"Expected 2D feature matrix, got shape {X_arr.shape}")
         self.n_features_in_ = int(X_arr.shape[1])
+        # Only from the data. ``feature_names_in_`` means "column names seen
+        # during fit", as its docstring and sklearn both define it; the
+        # ``feature_names`` *parameter* supplies component labels for reporting
+        # and says nothing about what fit saw. Deriving it from the parameter
+        # made every model built with explicit labels -- including the
+        # one-vs-rest heads, which are constructed with them -- claim names its
+        # training array never had, so predicting on that same array warned
+        # that it lacked feature names. Component labels stay in
+        # ``feature_names_`` via ``_resolve_names`` below.
         names = None
         if hasattr(X, "columns"):
             names = np.asarray([str(c) for c in X.columns], dtype=object)
-        elif self.feature_names is not None:
-            names = np.asarray([str(n) for n in self.feature_names], dtype=object)
         if names is not None and len(names) == self.n_features_in_:
             self.feature_names_in_ = names
         elif hasattr(self, "feature_names_in_"):
@@ -249,6 +597,12 @@ class _BaseSRAE(BaseEstimator):
         for i, spec in enumerate(self.specs_):
             if isinstance(self.blocks_[i], _MAIN_BLOCKS):
                 self._main_feature_of_block[spec.name] = i
+        # What auto-dispatch actually built, per input column. ``feature_types_``
+        # records the *request*, so under the default ``'auto'`` it is a column
+        # of "auto" that says nothing about the fitted model -- the one thing a
+        # reader of it wants to know.
+        self.feature_kinds_ = [blk.kind for blk in self.blocks_
+                               if isinstance(blk, _MAIN_BLOCKS)]
         return np.column_stack(cols)
 
     def _main_design_for_pair(self, Z, pair):
@@ -285,40 +639,225 @@ class _BaseSRAE(BaseEstimator):
                 return spec
         raise KeyError(name)
 
+    # --------------------------------------------- main-effect misspecification
+    #: Evidence gain, in nats, above which an auto-assigned ``LinearBlock`` is
+    #: reported as unable to express its feature's effect.  Same scale and the
+    #: same calibration style as ``interaction_gain_threshold``: measured on a
+    #: three-level feature, a genuinely linear effect scores under 1 nat and a
+    #: symmetric U-shape scores in the hundreds, so 4.0 separates them with
+    #: wide margin on both sides.
+    _LINEAR_MISFIT_GAIN = 4.0
+
+    def _flag_linear_misfit(self, X, Z, y, fit):
+        """Names of features whose auto ``LinearBlock`` cannot fit their effect.
+
+        A ``LinearBlock`` is a single column, linear in the numeric codes.  If a
+        low-cardinality feature is nominal, or its effect is non-monotone in
+        those codes, the least-squares slope is near zero and :math:`\\kappa_j`
+        shrinks what remains, so the feature is fitted as flat.  It does land in
+        ``at_boundary_`` -- but that reads as "no effect", which is the opposite
+        of the truth and the more dangerous of the two readings.
+
+        Scoring an indicator basis for the same feature against the main-effect
+        residuals separates the two cases, with the machinery screening already
+        uses.  Only ``'auto'`` features are examined: an explicit
+        ``feature_types='linear'`` is a modelling decision, not a default.
+        """
+        resid = self._working_residuals(Z, y, fit)
+        ctx = self._screen_context(Z, y, fit)
+        if ctx is None:
+            base_ev = _gaussian_null_log_evidence(resid)
+
+        flagged = []
+        for j, ftype in enumerate(self.feature_types_):
+            idx = self._main_feature_of_block.get(self.feature_names_[j])
+            if ftype != "auto" or idx is None:
+                continue
+            if not isinstance(self.blocks_[idx], LinearBlock):
+                continue
+            x = X[:, j]
+            levels = np.unique(x[np.isfinite(x)])
+            # Two levels are already saturated by one column; nothing to miss.
+            if len(levels) < 3:
+                continue
+            D = (x[:, None] == levels[None, :-1]).astype(float)
+            D = D - D.mean(axis=0)
+            sd = D.std(axis=0)
+            sd[sd < 1e-12] = 1.0
+            D = D / sd
+            # Residualize against the fitted design: the question is what the
+            # indicators add, not what the model already explains.
+            D = D - Z @ np.linalg.lstsq(Z, D, rcond=None)[0]
+            keep = D.std(axis=0) > 1e-8
+            if not keep.any():
+                continue
+            D = D[:, keep]
+            spec = BlockSpec(self.feature_names_[j], slice(0, D.shape[1]),
+                             np.zeros(D.shape[1]))
+            if ctx is None:
+                gain = fit_gaussian_eb(
+                    D, resid, [spec], max_iter=30, tol=1e-4)["evidence"] - base_ev
+            else:
+                gain = screen_logistic_laplace(
+                    D, y, ctx["eta"], [spec], max_iter=30, tol=1e-4)["gain"]
+            if gain > self._LINEAR_MISFIT_GAIN:
+                flagged.append(self.feature_names_[j])
+
+        if flagged:
+            warnings.warn(
+                f"features {flagged} have at most max_linear_card="
+                f"{self.max_linear_card} distinct values and so were fitted "
+                f"with a single column linear in their numeric codes, but an "
+                f"indicator basis explains substantially more of the residual "
+                f"-- their effect is not linear in those codes and is being "
+                f"fitted as flat. Set feature_types='factor' for them (or "
+                f"lower max_linear_card) and refit. Listed in needs_factor_.",
+                RuntimeWarning,
+                stacklevel=3,
+            )
+        return flagged
+
+    def _kinds_from_heads(self):
+        """Realized block kinds, taken from the one-vs-rest heads.
+
+        A multiclass parent that never builds its own main blocks -- the pooled
+        and scale-integrated variants -- would otherwise be missing
+        ``feature_kinds_`` entirely. Every head sees the same columns and the
+        same ``feature_types``, so auto-dispatch resolves identically; the
+        first head is representative, and the assertion below is cheap enough
+        to keep that from being an assumption.
+        """
+        kinds = [getattr(e, "feature_kinds_", None) for e in self.estimators_]
+        kinds = [k for k in kinds if k is not None]
+        if not kinds:
+            return None
+        if any(k != kinds[0] for k in kinds[1:]):
+            # Same data and same dispatch rule, so this cannot happen without a
+            # bug; say which rather than silently picking one.
+            raise RuntimeError(
+                f"one-vs-rest heads disagree on realized block kinds: {kinds}"
+            )
+        return list(kinds[0])
+
+    def _needs_factor_from_heads(self):
+        """Ordered union of the one-vs-rest heads' ``needs_factor_``.
+
+        Unlike ``at_boundary_``, this is a statement about the design rather
+        than about one head's fit, and the remedy is the same whichever head
+        noticed -- so the multiclass parent carries it instead of making the
+        caller walk ``estimators_``.
+        """
+        out = []
+        for est in self.estimators_:
+            for name in getattr(est, "needs_factor_", ()):
+                if name not in out:
+                    out.append(name)
+        return out
+
+    # ------------------------------------------------- pre-filter surrogate
+    #: Levels a factor side may have before the pre-filter surrogate falls back
+    #: to a quadratic in the numeric codes.  Indicator marginals make the
+    #: surrogate coding-invariant, but their products grow as the product of the
+    #: two sides' cardinalities, and the surrogate has to stay cheap enough to
+    #: evaluate for every candidate pair -- that is its entire purpose.
+    _SURROGATE_MAX_LEVELS = 6
+
+    def _surrogate_marginal(self, x, levels):
+        """Small per-side basis for the pre-filter: quadratic, or indicators.
+
+        The quadratic is what lets the surrogate see interactions that are even
+        in one or both arguments; a centered product alone cannot.
+        """
+        if levels is not None and len(levels) <= self._SURROGATE_MAX_LEVELS:
+            D = (x[:, None] == np.asarray(levels, float)[None, :]).astype(float)
+            return D[:, :-1]        # drop-one: span is invariant to relabelling
+        # Center, then scale the whole [c, c^2] block by sd(c) — not the
+        # columnwise standardization [c/sd, (c/sd)^2]. Rankings are invariant
+        # either way when the surrogate Gram is full rank.
+        z = x - x.mean()
+        sd = z.std()
+        return np.column_stack([z, z * z]) / (sd if sd > 1e-12 else 1.0)
+
+    def _surrogate_block(self, X, pair, levels):
+        """Interaction-only columns of the pair's small tensor surrogate.
+
+        Products of the two marginal bases, residualized against the additive
+        span they sit in.  This is the cheap analogue of the purification the
+        full screen performs: without it a column such as ``z_j^2 z_k^2`` would
+        score on main-effect curvature the main blocks have already absorbed.
+        """
+        Mj = self._surrogate_marginal(X[:, pair[0]], levels[0])
+        Mk = self._surrogate_marginal(X[:, pair[1]], levels[1])
+        U = (Mj[:, :, None] * Mk[:, None, :]).reshape(len(X), -1)
+        A = np.column_stack([np.ones(len(X)), Mj, Mk])
+        return U - A @ np.linalg.lstsq(A, U, rcond=None)[0]
+
     # -------------------------------------------------------- interactions
-    def _screen_interactions(self, X, Z, resid):
+    def _screen_context(self, Z, y, fit):
+        """What the screen needs beyond the candidate design, or ``None``.
+
+        ``None`` selects the Gaussian screen, whose residual variance is a
+        single scalar and which therefore needs nothing else.  A non-Gaussian
+        engine returns the frozen linear predictor and the observed-information
+        weights of its own likelihood, so that candidates are scored under the
+        likelihood the model is actually fitted with.
+        """
+        return None
+
+    def _screen_interactions(self, X, Z, y, resid, ctx=None, only=None):
         """Rank candidate pairs by evidence gain of a purified tensor block
-        fitted to residuals; keep pairs whose gain clears the threshold."""
+        fitted to residuals; return *every* scored pair, gain-sorted.
+
+        Without ``ctx`` the gain is the exact Gaussian log Bayes factor for the
+        block; with it, the Laplace log Bayes factor under the fitted
+        likelihood.  Either way it is conditional on the fit ``resid`` came
+        from.  ``only`` restricts scoring to an already-shortlisted set of
+        pairs, which is how re-screening rounds skip the pre-filter.
+
+        The threshold is deliberately *not* applied here.  A gain is only
+        comparable to ``interaction_gain_threshold`` within the round that
+        produced it, and :meth:`_select_interactions` needs the pairs below it
+        as well -- a pair deflated under the threshold by a strong unmodelled
+        surface has to stay a candidate for the round after that surface is
+        admitted.  Admission is the caller's decision; this method only scores.
+        """
         n, p = X.shape
-        pairs = [(j, k) for j in range(p) for k in range(j + 1, p)]
-        if len(pairs) > self.max_screen_pairs:
-            # Cheap pre-ranking: |corr| of the standardized product with resid.
+        pairs = ([(j, k) for j in range(p) for k in range(j + 1, p)]
+                 if only is None else list(only))
+        if only is None and len(pairs) > self.max_screen_pairs:
+            # Cheap pre-ranking by the multi-degree-of-freedom score statistic
+            # of the pair's tensor surrogate, in the metric the full screen
+            # uses.  Ranking by a single centered product instead is blind to
+            # any interaction even in one of its arguments, and such a pair is
+            # then never scored at all -- a false negative the threshold and
+            # max_interactions cannot recover from.
             scores = []
-            r = resid - resid.mean()
-            rn = np.linalg.norm(r) + 1e-300
-            for (j, k) in pairs:
-                xj = (X[:, j] - X[:, j].mean())
-                xk = (X[:, k] - X[:, k].mean())
-                prod = xj * xk
-                prod -= prod.mean()
-                denom = np.linalg.norm(prod) * rn + 1e-300
-                scores.append(abs(float(prod @ r)) / denom)
+            for pair in pairs:
+                U = self._surrogate_block(X, pair, self._pair_levels(pair))
+                g = U.T @ resid
+                M = U.T @ U if ctx is None else (U.T * ctx["weights"]) @ U
+                scores.append(float(g @ np.linalg.pinv(M, rcond=1e-10) @ g))
             order = np.argsort(scores)[::-1][: self.max_screen_pairs]
             pairs = [pairs[i] for i in order]
 
         results = []
-        var_r = float(np.var(resid))
-        n_obs = len(resid)
-        # Evidence of the empty (noise-only) model for the residuals.
-        base_ev = -0.5 * n_obs * (np.log(2 * np.pi * max(var_r, 1e-12)) + 1.0)
+        if ctx is None:
+            # Evidence of the empty (noise-only) model for the residuals; the
+            # likelihood-matched branch scores against the offset-only
+            # log-likelihood instead, which needs no separate baseline.
+            base_ev = _gaussian_null_log_evidence(resid)
         for (j, k) in pairs:
             tb = TensorBlock((j, k), levels=self._pair_levels((j, k)))
             try:
                 T = tb.fit(X[:, j], X[:, k], self._main_design_for_pair(Z, (j, k)))
             except ValueError as exc:
-                # Numerical failure for this pair only (non-finite values, or
-                # LinAlgError from the purification lstsq -- a ValueError
-                # subclass). Skip the candidate but say so: a silent skip is
+                # Numerical failure for this pair only. ``ValueError`` is
+                # deliberately the whole net: ``numpy.linalg.LinAlgError``
+                # subclasses it (and ``scipy.linalg.LinAlgError`` *is* the numpy
+                # one), so this catches a failed purification ``lstsq`` and a
+                # failed Cholesky inside the engine alike -- naming
+                # ``LinAlgError`` separately would be redundant, not wider.
+                # Skip the candidate but say so: a silent skip is
                 # indistinguishable from a pair that simply screened poorly.
                 # Anything else (TypeError, AttributeError, ...) is a bug and
                 # must propagate rather than be swallowed as a skipped pair.
@@ -333,13 +872,59 @@ class _BaseSRAE(BaseEstimator):
                 continue
             spec = BlockSpec(f"{self.feature_names_[j]}*{self.feature_names_[k]}",
                              slice(0, T.shape[1]), tb.s_)
-            fit = fit_gaussian_eb(T, resid, [spec], max_iter=30, tol=1e-4)
-            gain = fit["evidence"] - base_ev
+            if ctx is None:
+                fit = fit_gaussian_eb(T, resid, [spec], max_iter=30, tol=1e-4)
+                gain = fit["evidence"] - base_ev
+            else:
+                gain = screen_logistic_laplace(T, y, ctx["eta"], [spec],
+                                               max_iter=30, tol=1e-4)["gain"]
             results.append((gain, (j, k), tb))
         results.sort(key=lambda t: -t[0])
-        chosen = [(g, pr, tb) for g, pr, tb in results
-                  if g > self.interaction_gain_threshold][: self.max_interactions]
-        return chosen
+        return results
+
+    def _select_interactions(self, X, Z, y, fit):
+        """Admit interaction blocks one at a time, re-screening between each.
+
+        A single strong surface inflates the score of every pair that shares a
+        feature with it, because those pairs are scored against residuals that
+        still contain it.  Admitting the best pair, refitting, and re-scoring
+        the shortlist against residuals that now carry the admitted surface
+        removes that leakage at its source, rather than leaving
+        ``max_interactions`` to bound how many companions get in.
+
+        Leakage is not the only way a strong surface distorts a round.  It also
+        *deflates* every other pair: the unmodelled surface sits in the
+        residuals the baseline variance is computed from, so a genuine
+        companion is scored against inflated noise and can fall under the
+        threshold.  The shortlist therefore carries every pair scored in the
+        round, not only the ones that cleared -- a deflated pair gets rescored
+        against the cleaner residuals of the next round, which is exactly when
+        its gain recovers.  Dropping it at the threshold instead would repeat,
+        one stage later, the pre-filter defect of discarding a candidate that
+        is then never scored again.
+
+        The cost is one refit per admitted block, plus rescoring the retained
+        candidates -- bounded by ``max_screen_pairs``, the budget already opted
+        into.  The pre-filter pass over every candidate pair still happens once,
+        since re-screening rounds pass an explicit shortlist.
+        """
+        self.interactions_ = []
+        shortlist = None
+        while len(self.interactions_) < self.max_interactions:
+            resid = self._working_residuals(Z, y, fit)
+            ranked = self._screen_interactions(
+                X, Z, y, resid, self._screen_context(Z, y, fit), only=shortlist,
+            )
+            # ``ranked`` is every scored pair; only the best one is admitted,
+            # and only if it clears the threshold in this round.
+            if not ranked or ranked[0][0] <= self.interaction_gain_threshold:
+                break
+            Z = self._add_interaction_blocks(X, Z, ranked[:1])
+            fit = self._fit_engine(Z, y)
+            shortlist = [pair for _, pair, _ in ranked[1:]]
+            if not shortlist:
+                break
+        return Z, fit
 
     def _add_interaction_blocks(self, X, Z, chosen):
         cols = [Z]
@@ -352,7 +937,7 @@ class _BaseSRAE(BaseEstimator):
             self.blocks_.append(tb)
             cols.append(T)
             start += T.shape[1]
-        self.interactions_ = [
+        self.interactions_ = list(getattr(self, "interactions_", None) or []) + [
             dict(pair=pair, name=f"{self.feature_names_[pair[0]]}*{self.feature_names_[pair[1]]}",
                  screen_gain=float(gain))
             for gain, pair, tb in chosen
@@ -494,7 +1079,7 @@ class _BaseSRAE(BaseEstimator):
         if grid is None:
             if isinstance(blk, FactorBlock):
                 # Discrete levels only; a dense linspace is meaningless for
-                # drop-one dummies (off-level points map to the reference).
+                # nominal contrasts (off-level points use the unseen fallback).
                 grid = np.asarray(blk.levels_, dtype=float)
             else:
                 lo, hi = self._xmin[j], self._xmax[j]
@@ -539,7 +1124,7 @@ class _BaseSRAE(BaseEstimator):
         # Capture sklearn metadata from original X (before coercion).
         self._set_sklearn_fit_attrs(X)
         X = self._coerce(X)
-        y = np.asarray(y, dtype=float).ravel()
+        y = self._coerce_y(y)
         if X.shape[0] != y.shape[0]:
             raise ValueError(
                 f"X and y have incompatible lengths: {X.shape[0]} vs {y.shape[0]}"
@@ -549,15 +1134,10 @@ class _BaseSRAE(BaseEstimator):
 
         Z = self._fit_main_blocks(X)
         fit = self._fit_engine(Z, y)
+        self.needs_factor_ = self._flag_linear_misfit(X, Z, y, fit)
 
         if self.interactions in ("auto", True):
-            resid = self._working_residuals(Z, y, fit)
-            chosen = self._screen_interactions(X, Z, resid)
-            if chosen:
-                Z = self._add_interaction_blocks(X, Z, chosen)
-                fit = self._fit_engine(Z, y)
-            else:
-                self.interactions_ = []
+            Z, fit = self._select_interactions(X, Z, y, fit)
         else:
             self.interactions_ = []
 
@@ -574,7 +1154,7 @@ class _BaseSRAE(BaseEstimator):
 
     #: A component using less than half an effective parameter is treated as
     #: driven to the ARD boundary rather than estimated: its precision is
-    #: still growing with ``max_iter`` and is not a converged quantity.
+    #: on a precision boundary and is not an ordinary interior estimate.
     #:
     #: Calibrated at the *default* ``max_iter`` / ``tol``, which is where it
     #: has to work.  Over 8 seeds an exactly irrelevant orthogonal feature
@@ -589,12 +1169,11 @@ class _BaseSRAE(BaseEstimator):
         """Names of components sitting at the ARD boundary (precision -> inf).
 
         The evidence for a component with no signal is maximized at infinite
-        precision, so the EM iteration never reaches an interior optimum --
-        ``kappa`` grows roughly linearly in the iteration count while the
-        evidence trace flattens. The loop then stops on the evidence
-        tolerance, so the reported precision reflects ``tol`` and
-        ``max_iter`` rather than the data. edf is the stable signal: it goes
-        to zero regardless of where the iteration was cut off.
+        precision, so a finite-bounded optimizer can only report a boundary
+        approximation rather than an interior estimate.  In the Gaussian EM
+        route the precision can keep growing with the iteration count; in the
+        binary logistic route it may reach the log-precision bound.  edf is the
+        stable signal: it goes to zero regardless of the finite stopping rule.
         """
         return sorted(
             name for name, e in self.edf_.items()
@@ -645,6 +1224,8 @@ class SRAERegressor(RegressorMixin, _BaseSRAE):
         U-shape) are misspecified and tend to fit flat. Prefer
         ``feature_types='factor'`` (or a per-column dict entry) for those
         columns; lower this threshold or set ``0`` to force splines under auto.
+        ``fit`` warns and lists any such feature in ``needs_factor_``, so the
+        default does not fail silently.
 
     feature_types : None, str, sequence of str, or dict, default=None
         Per-feature block choice. ``None`` (and the string ``'auto'``) uses the
@@ -660,7 +1241,8 @@ class SRAERegressor(RegressorMixin, _BaseSRAE):
         * ``'spline'`` (``'continuous'``, ``'numeric'``) —
           :class:`~srae.blocks.SplineBlock`.
         * ``'factor'`` (``'categorical'``, ``'nominal'``, ``'cat'``) —
-          :class:`~srae.blocks.FactorBlock` (drop-one dummies + shared ARD).
+          :class:`~srae.blocks.FactorBlock` (orthonormal level contrasts +
+          shared ARD).
 
         Resolved types are stored on ``feature_types_`` after ``fit``.
 
@@ -673,17 +1255,27 @@ class SRAERegressor(RegressorMixin, _BaseSRAE):
 
     max_screen_pairs : int, default=40
         Number of candidate pairs scored by full evidence. When
-        ``p * (p - 1) / 2`` exceeds this, a product-correlation pre-filter
-        selects which pairs to score. Set to the full pair count to disable
-        the pre-filter.
+        ``p * (p - 1) / 2`` exceeds this, a pre-filter ranks pairs by the score
+        statistic of a cheap quadratic tensor surrogate and keeps the top
+        ``max_screen_pairs``. The surrogate spans degree-two products, so a
+        surface orthogonal to all of them can still be dropped before it is
+        scored; set this to the full pair count to disable the pre-filter.
 
     interaction_gain_threshold : float, default=4.0
-        Minimum evidence gain, in nats, for a pair to be retained. This is a
-        structural setting, not a calibrated false-discovery control. The
-        default is also calibrated against a specific tensor basis convention
-        -- a ridge on tensor B-spline coefficients is not invariant to how the
-        marginals are parametrized -- so it does not transfer to a differently
-        parametrized tensor basis. See ``docs/user_guide/interactions.rst``.
+        Minimum evidence gain, in nats, for a pair to be admitted. The gain is
+        the exact Gaussian log Bayes factor for the purified tensor block,
+        conditional on the fit it was scored against. This is a structural
+        setting, not a calibrated false-discovery control.
+
+        Since 0.0.8 the roughness penalty is a functional of the fitted
+        surface, so the gain no longer depends on how the marginals are
+        parametrized and the default is no longer tied to a coefficient
+        convention (the isotropic ridge it replaced was: reparametrizing the
+        marginals moved the gain by 1.7 nats, against
+        :math:`8 \\times 10^{-11}` now). It does remain tied to the
+        *structural* choices -- marginal resolution, the purification, and the
+        isotropic combination of the penalty terms. See
+        ``docs/user_guide/interactions.rst``.
 
     max_iter : int, default=200
         Maximum number of EM iterations.
@@ -728,12 +1320,23 @@ class SRAERegressor(RegressorMixin, _BaseSRAE):
         converged estimates -- read them as "pruned to zero", and use
         ``edf_`` (which is stable) to judge contribution.
 
+    needs_factor_ : list of str
+        Features that auto-dispatch gave a ``LinearBlock`` but whose effect is
+        not linear in their numeric codes, so they are being fitted as flat. An
+        indicator basis for them explains substantially more of the residual.
+        ``fit`` also warns. Refit with ``feature_types='factor'`` for these
+        columns, or lower ``max_linear_card``. Empty unless auto-dispatch built
+        a ``LinearBlock``; an explicit ``feature_types='linear'`` is never
+        flagged, being a modelling decision rather than a default.
+
     n_iter_ : int
         Number of EM iterations actually run.
 
     interactions_ : list of dict
-        Retained interactions, each with keys ``'pair'``, ``'name'`` and
-        ``'screen_gain'``.
+        Admitted interactions, each with keys ``'pair'``, ``'name'`` and
+        ``'screen_gain'``, in admission order. Blocks are admitted one at a
+        time with a refit between, so ``'screen_gain'`` is conditional on every
+        block admitted before it, not on the main-effect fit alone.
 
     blocks_ : list
         Fitted basis blocks, aligned with ``specs_``.
@@ -746,9 +1349,17 @@ class SRAERegressor(RegressorMixin, _BaseSRAE):
 
     feature_types_ : list of str
         Canonical per-column types resolved at fit time
-        (``'auto'``, ``'linear'``, ``'spline'``, or ``'factor'``). Note that
-        ``'auto'`` records the *request*, not the block that was built; inspect
-        ``blocks_`` for the realized type.
+        (``'auto'``, ``'linear'``, ``'spline'``, or ``'factor'``). This is the
+        *request*: under the default ``'auto'`` every entry reads ``'auto'``,
+        whatever was built. Read ``feature_kinds_`` for what auto-dispatch
+        actually chose.
+
+    feature_kinds_ : list of str
+        Realized block kind per input column, aligned with ``feature_names_``:
+        ``'spline'``, ``'linear'`` or ``'factor'``. This is the resolved
+        counterpart to ``feature_types_`` -- the same information ``summary()``
+        reports as ``kind``, but per feature and in input order rather than
+        ranked by importance.
 
     n_features_in_ : int
         Number of features seen during ``fit``.
@@ -772,9 +1383,14 @@ class SRAERegressor(RegressorMixin, _BaseSRAE):
 
     Predictive intervals include intercept sampling variance
     (:math:`\\sigma^2 / n`) but still condition on the estimated
-    hyperparameters, the selected interaction set and the fixed basis. They
-    do not propagate interaction-selection uncertainty; see
-    :meth:`predict_interval` for coverage behaviour at small :math:`n`.
+    hyperparameters, the selected interaction set and the fixed basis. They do
+    not propagate interaction-selection uncertainty. Measured on a 5-feature
+    additive truth at nominal 90%, forcing all ten candidate pairs into the
+    model costs about 2 coverage points at :math:`n = 100`, falling to 0.3 by
+    :math:`n = 400`; at the default threshold, where almost nothing spurious is
+    admitted, the cost is not separable from the 1-3 point small-:math:`n`
+    shortfall present with ``interactions=False`` as well. See
+    :meth:`predict_interval`.
 
     References
     ----------
@@ -859,7 +1475,7 @@ class SRAERegressor(RegressorMixin, _BaseSRAE):
         if not hasattr(self, "beta_"):
             raise RuntimeError("This SRAERegressor instance is not fitted yet. "
                                "Call 'fit' with appropriate arguments before using this estimator.")
-        Z = self._design(self._coerce(X))
+        Z = self._design(self._coerce_predict(X))
         mean = self._ymean + Z @ self.beta_
         if not return_std:
             return mean
@@ -894,45 +1510,41 @@ class SRAERegressor(RegressorMixin, _BaseSRAE):
         upper : ndarray of shape (n_samples,)
             Upper interval endpoint.
 
+        Raises
+        ------
+        ValueError
+            If ``level`` is not strictly between 0 and 1.
+
         Notes
         -----
         Conditions on the estimated hyperparameters, the selected interaction
         set and the fixed basis; selection uncertainty is not propagated.
 
-        **Coverage is optimistic at small n, and the shortfall is an
-        n-effect.** On a well-specified Gaussian design (3 features, smooth
-        additive truth, :math:`\\sigma^2 = 0.25`, 40-60 replicates), nominal
-        90% intervals covered:
-
-        ===========  ==========  ==============================
-        ``n_train``  coverage    :math:`\\hat{\\sigma}^2` (true 0.25)
-        ===========  ==========  ==============================
-        60           85.1%       0.225
-        100          87.4%       0.237
-        200          89.3%       0.250
-        400          89.8%       0.252
-        ===========  ==========  ==============================
-
-        The cause is *not* a missing degrees-of-freedom correction:
-        :math:`\\hat{\\sigma}^2` already equals
+        **Intervals can be optimistic at small n.** They condition on the
+        estimated smoothing parameters, so they omit uncertainty in those
+        parameters as well as interaction-selection uncertainty. This is a
+        known empirical-Bayes limitation, not a missing degrees-of-freedom
+        correction: :math:`\\hat{\\sigma}^2` already equals
         :math:`\\mathrm{RSS}/(n - \\mathrm{edf})` at the EM fixed point, since
         :math:`\\operatorname{tr}(\\Sigma \\mathbf{Z}^\\top\\mathbf{Z}) =
-        \\sigma^2 \\, \\mathrm{edf}`.  What is missing is uncertainty in the
-        *smoothing parameters* themselves, which are estimated from the same
-        data and then conditioned upon -- a known shortfall for empirical-Bayes
-        GAM intervals (see Wood, *Generalized Additive Models*, 2nd ed., on
-        smoothing-parameter uncertainty).  Interaction-selection uncertainty is
-        a separate concern and contributed nothing measurable in this
-        experiment.
+        \\sigma^2 \\, \\mathrm{edf}`.
 
-        Integrating the hyperparameter scale recovers most of the gap: at
-        :math:`n = 100` :class:`~srae.SRAERegressorSI` reached 89.3% against
-        87.4% here, and 90.5% versus 89.3% at :math:`n = 200`.  Prefer the
-        scale-integrated variants when interval calibration matters at small
-        :math:`n`.
+        ``benchmarks/run_coverage_sweep.py`` is the reproducible calibration
+        experiment. Its default test covariates are conditionally in the
+        fitted training support; use ``--test-domain population`` for a
+        separately labelled extrapolation-mixed result. It prints a
+        scale-integrated comparison only when every replicate clears its ESS
+        and split-Rhat convergence gates. Do not quote a scale-integrated
+        coverage figure without those diagnostics or without validating the
+        target population.
         """
         from scipy.stats import norm
 
+        level = float(level)
+        if not (0.0 < level < 1.0):
+            raise ValueError(
+                f"level must satisfy 0 < level < 1; got {level}"
+            )
         mean, std = self.predict(X, return_std=True)
         z = norm.ppf(0.5 + level / 2)
         return mean - z * std, mean + z * std
@@ -953,11 +1565,22 @@ class SRAERegressor(RegressorMixin, _BaseSRAE):
         score : float
             :math:`R^2`, with 1.0 the best possible value. May be negative
             for a model worse than the mean predictor.
+
+        Notes
+        -----
+        Follows :func:`sklearn.metrics.r2_score` on the degenerate case of a
+        constant ``y``, where the total sum of squares is zero and the ratio is
+        undefined: 1.0 if the prediction is exact, 0.0 otherwise. Computing the
+        ratio anyway would raise ``ZeroDivisionError`` on a target that is
+        merely constant in the test split -- a data property, not an error.
         """
         y = np.asarray(y, float).ravel()
         pred = self.predict(X)
         ss = float(np.sum((y - pred) ** 2))
-        return 1.0 - ss / float(np.sum((y - y.mean()) ** 2))
+        sst = float(np.sum((y - y.mean()) ** 2))
+        if sst == 0.0:
+            return 1.0 if ss == 0.0 else 0.0
+        return 1.0 - ss / sst
 
 
 class SRAEClassifier(ClassifierMixin, _BaseSRAE):  # noqa: D101 - see class docstring
@@ -973,15 +1596,19 @@ class SRAEClassifier(ClassifierMixin, _BaseSRAE):  # noqa: D101 - see class docs
             \\beta_0 + \\sum_j f_j(x_j)
             + \\sum_{(j,k) \\in \\mathcal{S}} f_{jk}(x_j, x_k)\\right).
 
-    Multiclass problems are handled by a one-vs-rest ensemble of binary SRAEs
-    whose log-odds are coupled through a softmax. Each per-class model remains a
-    fully transparent additive model, exposed through ``estimators_``.
+    Multiclass problems use a one-vs-rest ensemble of binary SRAEs to *discover*
+    structure -- which blocks, which interaction pairs -- and are then refitted
+    as one joint multinomial model over that structure. Each per-class model
+    remains a fully transparent additive model, exposed through ``estimators_``.
 
-    For binary fits, predicted probabilities are *moderated*: the posterior
-    variance of the linear predictor enters the link, so predictions shrink
-    toward 0.5 where the model is least certain. The default multiclass path
-    instead applies a softmax to the independently fitted one-vs-rest
-    log-odds; it does not apply binary moderation to each head.
+    Predicted probabilities are *moderated*: the posterior variance of the
+    linear predictor enters the link, so predictions shrink toward the neutral
+    point where the model is least certain. For binary fits that point is 0.5.
+    The default multiclass path (``multiclass_link='joint'``) moderates the
+    joint multinomial logits toward ``1/K`` by a single factor per row, and at
+    ``K = 2`` reduces exactly to the binary case. The legacy ``'softmax'`` and
+    ``'normalized_ovr'`` routes, kept only to reproduce published results, do
+    not; see ``multiclass_link``.
 
     Read more in the :ref:`User Guide <user_guide>`.
 
@@ -996,7 +1623,8 @@ class SRAEClassifier(ClassifierMixin, _BaseSRAE):  # noqa: D101 - see class docs
         Auto-dispatch only: features with at most this many distinct values
         receive a :class:`~srae.blocks.LinearBlock`. That column is linear in
         the numeric codes; use ``feature_types='factor'`` for nominal or
-        non-monotone low-cardinality effects. ``0`` disables the auto rule.
+        non-monotone low-cardinality effects. ``fit`` warns and lists such
+        features in ``needs_factor_``. ``0`` disables the auto rule.
 
     feature_types : None, str, sequence of str, or dict, default=None
         Per-feature block choice (``'auto'``, ``'linear'``, ``'spline'``,
@@ -1012,12 +1640,14 @@ class SRAEClassifier(ClassifierMixin, _BaseSRAE):  # noqa: D101 - see class docs
 
     max_screen_pairs : int, default=40
         Number of candidate pairs scored by full evidence before the
-        product-correlation pre-filter engages.
+        tensor-surrogate pre-filter engages. See :class:`SRAERegressor`.
 
     interaction_gain_threshold : float, default=4.0
-        Minimum evidence gain, in nats, for a pair to be retained. Calibrated
-        against SRAE's tensor basis convention and not transferable to a
-        differently parametrized one; see ``docs/user_guide/interactions.rst``.
+        Minimum evidence gain, in nats, for a pair to be admitted. The gain is
+        a Laplace log Bayes factor for the block under the Bernoulli
+        likelihood, conditional on the fit it was scored against. This is a
+        structural setting, not a calibrated false-discovery control; see
+        ``docs/user_guide/interactions.rst``.
 
     max_iter : int, default=200
         Maximum number of outer evidence iterations. Internally capped at 100
@@ -1049,14 +1679,15 @@ class SRAEClassifier(ClassifierMixin, _BaseSRAE):  # noqa: D101 - see class docs
 
     multiclass_link : {'joint', 'softmax', 'normalized_ovr'}, class attribute
         How class probabilities are produced. ``'joint'`` (default since
-        0.0.10) predicts from the joint multinomial posterior in ``joint_``,
-        moderating toward ``1/K``. ``'softmax'`` (the 0.0.6-0.0.9 default)
-        softmaxes the stacked one-vs-rest log-odds with no moderation;
-        ``'normalized_ovr'`` (to 0.0.5) moderates each head and divides by the
-        row sum. Both legacy routes measured worse than ``'joint'`` on
-        held-out log-loss; ``'softmax'`` measured worst of the three. Set on
-        the instance to reproduce older results; not a constructor parameter
-        and not returned by ``get_params``.
+        0.0.10) predicts from the joint multinomial posterior in ``joint_``
+        by Monte Carlo softmax averaging of Laplace draws.
+        ``'softmax'`` (the 0.0.6-0.0.9 default) softmaxes the stacked
+        one-vs-rest log-odds with no moderation; ``'normalized_ovr'`` (to
+        0.0.5) moderates each head and divides by the row sum. Both legacy
+        routes measured worse than ``'joint'`` on held-out log-loss;
+        ``'softmax'`` measured worst of the three. Set on the instance to
+        reproduce older results; not a constructor parameter and not
+        returned by ``get_params``.
 
     beta_ : ndarray of shape (n_basis,)
         Posterior mode of the stacked coefficients. Binary models only.
@@ -1065,8 +1696,11 @@ class SRAEClassifier(ClassifierMixin, _BaseSRAE):  # noqa: D101 - see class docs
         Laplace posterior covariance. Binary models only.
 
     evidence_ : float
-        Final approximate log marginal likelihood. For multiclass, the sum
-        over sub-models.
+        Final approximate log marginal likelihood. For multiclass this is the
+        *joint* multinomial value -- a single coherent marginal likelihood,
+        which strictly beats a sum of independent ones. It falls back to the
+        sum over ``estimators_`` only when the joint fit was skipped or failed,
+        which is warned about at fit time and leaves ``joint_`` as ``None``.
 
     evidence_history_ : ndarray
         Evidence at each iteration. May be non-monotone under the Laplace
@@ -1086,6 +1720,14 @@ class SRAEClassifier(ClassifierMixin, _BaseSRAE):  # noqa: D101 - see class docs
         ``edf_`` (which is stable) to judge contribution. Binary models only;
         for multiclass inspect each object in ``estimators_``.
 
+    needs_factor_ : list of str
+        Features that auto-dispatch gave a ``LinearBlock`` but whose effect is
+        not linear in their numeric codes, so they are being fitted as flat.
+        ``fit`` also warns. See :class:`SRAERegressor`. Unlike
+        ``at_boundary_`` this is defined for multiclass too, as the ordered
+        union over the one-vs-rest heads: it is a statement about the design
+        rather than about one head's fit.
+
     n_iter_ : int
         Number of iterations actually run. Binary models only; for multiclass
         inspect each object in ``estimators_``.
@@ -1095,6 +1737,14 @@ class SRAEClassifier(ClassifierMixin, _BaseSRAE):  # noqa: D101 - see class docs
 
     feature_names_ : list of str
         Component labels resolved at fit time.
+
+    feature_kinds_ : list of str
+        Realized block kind per input column, aligned with ``feature_names_``:
+        ``'spline'``, ``'linear'`` or ``'factor'``. Under the default
+        ``feature_types='auto'`` this is the only place the *built* basis is
+        reported per feature; ``feature_types_`` records the request. For
+        multiclass it is taken from the one-vs-rest heads, which resolve
+        identically on the same columns.
 
     n_features_in_ : int
         Number of features seen during ``fit``.
@@ -1113,12 +1763,25 @@ class SRAEClassifier(ClassifierMixin, _BaseSRAE):  # noqa: D101 - see class docs
     The Laplace approximation makes this path approximate: the monotone-ascent
     guarantee of the Gaussian EM argument does not carry over.
 
-    Multiclass fits remain a one-vs-rest ensemble: the heads are estimated
-    under K independent Bernoulli likelihoods, and ``evidence_`` is their sum,
-    so interaction screening is still uncoupled across classes. Only the
-    reported probabilities are coupled, through a softmax over the stacked
-    one-vs-rest log-odds (see ``multiclass_link``). A joint multinomial Laplace
-    approximation would couple the estimation as well.
+    Interaction candidates are screened under the Bernoulli likelihood, by
+    fitting each purified tensor block inside the linear predictor at the frozen
+    offset of the current fit and comparing Laplace evidence against the
+    offset-only log-likelihood. Blocks are admitted one at a time with a refit
+    between rounds, so a strong surface is removed from the residuals before its
+    companions are rescored. Screening power is nonetheless markedly lower than
+    in the regression path at equal ``n`` -- binary labels carry less
+    information about a smooth interaction surface -- so an empty
+    ``interactions_`` on a small problem means the screen lacked power, not that
+    no interaction exists.
+
+    Multiclass *structure discovery* remains one-vs-rest: the heads are screened
+    under K independent Bernoulli likelihoods, so which interaction pairs are
+    admitted is still decided per class, and ``estimators_`` holds those K
+    binary fits. Estimation is not uncoupled -- the union of the discovered
+    structure is refitted as one joint multinomial Laplace model, which supplies
+    the cross-class Hessian blocks that independent binary fits leave at zero,
+    and it is that posterior ``predict_proba`` reports from by default. What a
+    joint screen would additionally couple is the *selection*.
 
     Interaction screening has markedly less power under a Bernoulli likelihood
     than under a Gaussian one. An empty ``interactions_`` on a small
@@ -1159,6 +1822,14 @@ class SRAEClassifier(ClassifierMixin, _BaseSRAE):  # noqa: D101 - see class docs
         # Gradient-space pseudo-residuals for interaction screening.
         return y - _sigmoid(Z @ fit["beta"])
 
+    def _screen_context(self, Z, y, fit):
+        # Candidates are fitted at this frozen linear predictor under the
+        # Bernoulli likelihood; the weights are the observed information the
+        # engine's own Newton/IRLS step uses, and rank the cheap pre-filter.
+        eta = Z @ fit["beta"]
+        mu = _sigmoid(eta)
+        return {"eta": eta, "weights": np.clip(mu * (1.0 - mu), 1e-10, None)}
+
     def _finalize(self, y, fit):
         pass
 
@@ -1175,8 +1846,9 @@ class SRAEClassifier(ClassifierMixin, _BaseSRAE):  # noqa: D101 - see class docs
             Training data. Must be dense, numeric and finite.
 
         y : array-like of shape (n_samples,)
-            Class labels. Any hashable label type is supported; the sorted
-            unique values become ``classes_``.
+            Finite, non-missing discrete class labels. Numeric integer, bool,
+            string, and other scikit-learn-compatible categorical labels are
+            supported; the sorted unique values become ``classes_``.
 
         Returns
         -------
@@ -1191,21 +1863,31 @@ class SRAEClassifier(ClassifierMixin, _BaseSRAE):  # noqa: D101 - see class docs
         """
         self._set_sklearn_fit_attrs(X)
         Xa = self._coerce(X)
-        y = np.asarray(y).ravel()
+        y, classes = self._coerce_classification_y(y)
         if Xa.shape[0] != y.shape[0]:
             raise ValueError(
                 f"X and y have incompatible lengths: {Xa.shape[0]} vs {y.shape[0]}"
             )
-        self.classes_ = np.unique(y)
+        self.classes_ = classes
         if len(self.classes_) < 2:
             raise ValueError("need at least 2 classes")
         if len(self.classes_) == 2:
             self.estimators_ = None
+            # Clear any leftover multiclass joint state from a previous fit.
+            self._joint_ = None
+            self.joint_ = None
             y01 = (y == self.classes_[1]).astype(float)
             # Pass the original X: _BaseSRAE.fit re-runs _set_sklearn_fit_attrs
             # (idempotent), so column names survive instead of degrading to x0..xp.
             _BaseSRAE.fit(self, X, y01)
             return self
+        # Drop binary-only attributes left by a previous binary fit. They are
+        # documented as binary-only; keeping them on a multiclass parent made
+        # summary()/shape helpers and introspection look like a binary model.
+        for attr in ("beta_", "Sigma_", "evidence_history_", "edf_",
+                     "n_iter_", "at_boundary_"):
+            if hasattr(self, attr):
+                delattr(self, attr)
         # one-vs-rest ensemble for multiclass
         self.estimators_ = []
         for c in self.classes_:
@@ -1226,6 +1908,10 @@ class SRAEClassifier(ClassifierMixin, _BaseSRAE):  # noqa: D101 - see class docs
             for c, est in zip(self.classes_, self.estimators_)
             for info in est.interactions_
         ]
+        self.needs_factor_ = self._needs_factor_from_heads()
+        kinds = self._kinds_from_heads()
+        if kinds is not None:
+            self.feature_kinds_ = kinds
         self._fit_joint_multinomial(Xa, y)
         return self
 
@@ -1242,6 +1928,17 @@ class SRAEClassifier(ClassifierMixin, _BaseSRAE):  # noqa: D101 - see class docs
 
         Falls back to the stacked one-vs-rest route if the joint fit fails
         numerically, so a hard problem degrades rather than raising.
+
+        The main blocks are rebuilt here rather than borrowed from the heads,
+        which does fit the same basis twice: knots are quantiles of the same
+        column, so parent and children agree exactly (pinned by
+        ``TestJointParentBasis``). The duplication is deliberate. A block's
+        ``BlockSpec`` carries the mutable ``lam`` / ``kap`` that EM writes to,
+        so sharing spec objects would have the joint fit overwrite the
+        per-class hyperparameters the heads report through ``summary()`` and
+        ``edf_``. Rebuilding costs 0.6-1.8% of the multiclass fit -- measured
+        at ``n=600, p=4, K=3`` and ``n=2000, p=10, K=4`` -- which is not worth
+        an aliasing hazard between two objects the user can inspect separately.
         """
         Z = self._fit_main_blocks(X)
         pairs, seen = [], set()
@@ -1303,6 +2000,7 @@ class SRAEClassifier(ClassifierMixin, _BaseSRAE):  # noqa: D101 - see class docs
                 RuntimeWarning, stacklevel=3,
             )
             self._joint_ = None
+            self.joint_ = None
             self.evidence_ = float(sum(e.evidence_ for e in self.estimators_))
             return
 
@@ -1319,6 +2017,7 @@ class SRAEClassifier(ClassifierMixin, _BaseSRAE):  # noqa: D101 - see class docs
                 RuntimeWarning, stacklevel=2,
             )
             self._joint_ = None
+            self.joint_ = None
             self.evidence_ = float(sum(e.evidence_ for e in self.estimators_))
             return
 
@@ -1326,10 +2025,10 @@ class SRAEClassifier(ClassifierMixin, _BaseSRAE):  # noqa: D101 - see class docs
         # the parent. Those are documented as binary-only, and the one-vs-rest
         # children stay the per-class structural view that summary(),
         # shape_function() and the plotting helpers report: each child carries
-        # an absolute surface per class, whereas the joint model is a contrast
-        # parametrization against a reference class and has no coefficients for
-        # it at all. Mixing the two in one report would be worse than keeping
-        # them separate. ``evidence_`` does become the joint value, since a
+        # an absolute surface per class, whereas the joint model lives in the
+        # sum-to-zero contrast coordinates of ``contrasts`` and so has K-1 free
+        # predictors rather than one per class. Mixing the two in one report
+        # would be worse than keeping them separate. ``evidence_`` does become the joint value, since a
         # single coherent marginal likelihood strictly beats a sum of
         # independent ones.
         self._joint_ = fit
@@ -1397,9 +2096,12 @@ class SRAEClassifier(ClassifierMixin, _BaseSRAE):  # noqa: D101 - see class docs
             raise RuntimeError("This SRAEClassifier instance is not fitted yet. "
                                "Call 'fit' with appropriate arguments before using this estimator.")
         if self._is_multiclass:
-            return np.column_stack([e.decision_function(X)
+            # Checked here, not per head: the heads are fitted on the parent's
+            # coerced array and carry no feature names to compare against.
+            Xa = self._coerce_predict(X)
+            return np.column_stack([e.decision_function(Xa)
                                     for e in self.estimators_])
-        Z = self._design(self._coerce(X))
+        Z = self._design(self._coerce_predict(X))
         return Z @ self.beta_
 
     def predict_proba(self, X):
@@ -1432,7 +2134,8 @@ class SRAEClassifier(ClassifierMixin, _BaseSRAE):  # noqa: D101 - see class docs
         -------
         proba : ndarray of shape (n_samples, n_classes)
             Class probabilities, rows summing to one. For multiclass, the
-            stacked one-vs-rest log-odds are passed through a softmax; see
+            default ``multiclass_link='joint'`` is a Monte Carlo softmax
+            average under the joint Laplace posterior; see
             ``multiclass_link`` and :meth:`_multiclass_proba`.
         """
         if not hasattr(self, "classes_"):
@@ -1440,7 +2143,7 @@ class SRAEClassifier(ClassifierMixin, _BaseSRAE):  # noqa: D101 - see class docs
                                "Call 'fit' with appropriate arguments before using this estimator.")
         if self._is_multiclass:
             return self._multiclass_proba(X)
-        Z = self._design(self._coerce(X))
+        Z = self._design(self._coerce_predict(X))
         mu = Z @ self.beta_
         var = np.clip(np.einsum("ij,jk,ik->i", Z, self.Sigma_, Z), 0, None)
         p1 = _sigmoid(mu / np.sqrt(1.0 + np.pi * var / 8.0))
@@ -1450,24 +2153,51 @@ class SRAEClassifier(ClassifierMixin, _BaseSRAE):  # noqa: D101 - see class docs
         """Stacked one-vs-rest linear predictors, shape ``(n_samples, n_classes)``."""
         return np.column_stack([e.decision_function(X) for e in self.estimators_])
 
+    def _joint_predict_proba_mc(self, X):
+        """Monte Carlo softmax average under the joint Laplace posterior.
+
+        Draws ``gamma ~ N(beta, Sigma)`` in the sum-to-zero contrast
+        coordinates, maps each draw to class logits ``Z gamma C'``, softmaxes,
+        and averages.  Softmax is nonlinear, so shrinking the *mean* logits by
+        a single average contrast variance is not the posterior predictive and
+        can leave distinct covariances with the same average indistinguishable.
+        """
+        Zt = np.asarray(self._design(X), float)
+        G = self._joint_["beta"]                 # (K-1, p)
+        C = self._joint_["contrasts"]            # (K, K-1)
+        Sigma = self._joint_["Sigma"]
+        n_heads, p = G.shape
+        mean = G.ravel()
+        # Jittered Cholesky so a numerically singular Laplace covariance still
+        # yields draws rather than aborting prediction.
+        from .inference import _cho
+
+        c, low = _cho(Sigma, "joint multiclass predictive covariance")
+        # Sample N(0, Sigma) as L @ z (lower) or R.T @ z (upper).
+        rng = np.random.default_rng(_JOINT_MC_SEED)
+        z = rng.standard_normal((len(mean), _JOINT_MC_DRAWS))
+        L = np.tril(c) if low else np.triu(c).T
+        draws = mean[:, None] + L @ z            # ((K-1)p, n_draws)
+        total = None
+        for d in range(_JOINT_MC_DRAWS):
+            gamma = draws[:, d].reshape(n_heads, p)
+            eta = Zt @ gamma.T @ C.T
+            eta = eta - eta.max(axis=1, keepdims=True)
+            P = np.exp(eta)
+            P /= P.sum(axis=1, keepdims=True)
+            total = P if total is None else total + P
+        return total / float(_JOINT_MC_DRAWS)
+
     def _multiclass_proba(self, X):
         """Class probabilities from the joint multinomial posterior.
 
         ``multiclass_link="joint"`` (the default since 0.0.10) uses the
         Laplace posterior of the joint model fitted by
-        :meth:`_fit_joint_multinomial`, moderating the logits toward the
-        ``K``-class neutral point ``1/K``:
-
-        .. code-block:: text
-
-            p = softmax(eta / sqrt(1 + pi * vbar / 8))
-
-        with ``vbar`` the mean variance of the pairwise logit contrasts.  A
-        *common* factor per row -- rather than one per class -- is what keeps
-        this independent of which class is the reference, since adding a
-        constant to every logit leaves a softmax unchanged.  At ``K = 2`` it
-        reduces exactly to the binary moderated probability, and the joint
-        engine itself reduces to the logistic one.
+        :meth:`_fit_joint_multinomial`.  Probabilities are the Monte Carlo
+        average of softmaxed logit draws ``gamma ~ N(beta, Sigma)`` in the
+        sum-to-zero contrast coordinates, which integrates the full joint
+        covariance rather than shrinking mean logits by a single average
+        contrast variance.
 
         Two legacy routes remain, for reproducing published results:
 
@@ -1507,12 +2237,14 @@ class SRAEClassifier(ClassifierMixin, _BaseSRAE):  # noqa: D101 - see class docs
             # rather than ``softmax``: incoherent row sums are the lesser
             # defect, since softmax measured worse on both log-loss and ECE.
             link = "normalized_ovr"
+        # One check here, covering every link. The heads are fitted on the
+        # parent's coerced array and so carry no feature names of their own --
+        # the parent is the only object that can compare ``X`` against the
+        # names fit actually saw, and every branch below indexes columns by
+        # fit-time position.
+        X = self._coerce_predict(X)
         if link == "joint":
-            Eta, vbar = self._joint_logits_and_variance(X)
-            Eta = Eta / np.sqrt(1.0 + (np.pi / 8.0) * vbar)[:, None]
-            Eta = Eta - Eta.max(axis=1, keepdims=True)      # overflow-safe
-            P = np.exp(Eta)
-            return P / P.sum(axis=1, keepdims=True)
+            return self._joint_predict_proba_mc(X)
         if link == "normalized_ovr":
             P = np.column_stack([e.predict_proba(X)[:, 1] for e in self.estimators_])
             return P / P.sum(axis=1, keepdims=True)

@@ -25,8 +25,8 @@ residuals:
 3. Sample ``p(f | y) ∝ exp(evidence(f)) · prior(f)`` by random-walk
    Metropolis–Hastings on ``log f``.
 4. Predictive distribution = Monte Carlo average of the Gaussian predictive,
-   binary moderated-logistic probabilities, or paired-draw multiclass softmax
-   probabilities under each sample.
+   binary moderated-logistic probabilities, or paired conditional-Gaussian
+   multiclass logits passed through a softmax under each sample.
 
 This is **not** full Bayes, and the distinction is deliberate.  Step 2 fixes
 the relative per-block scales at data-dependent values ``θ*``, so the prior
@@ -66,11 +66,12 @@ from __future__ import annotations
 import warnings
 
 import numpy as np
-from scipy.linalg import cho_factor, cho_solve
+from scipy.linalg import cho_solve
 
 from .inference import (
     BlockSpec,
     _assemble_precision,
+    _cho,
     _map_logistic,
     _sigmoid,
     fit_gaussian_eb,
@@ -122,7 +123,7 @@ def _gaussian_log_evidence(Z, y, blocks, sigma2, M=None, Zty=None):
         Zty = Z.T @ y
     a = _assemble_precision(blocks)
     H = M / sigma2 + np.diag(a)
-    c, low = cho_factor(H, lower=True)
+    c, low = _cho(H, "scale-integration Gaussian posterior precision")
     beta = cho_solve((c, low), Zty / sigma2)
     Sigma = cho_solve((c, low), np.eye(p))
     resid = y - Z @ beta
@@ -196,6 +197,28 @@ _MAX_RHAT = 1.05
 def _array_draws(samples):
     """Draws that carry ``beta``/``Sigma`` (the thinned predictive subsample)."""
     return [s for s in samples if "beta" in s]
+
+
+def _multiclass_si_seed_streams(random_state, n_heads):
+    """Return separate, reproducible fit and prediction seeds per OvR head.
+
+    A multiclass SI model is a product of independently fitted binary
+    posteriors.  Reusing the parent's scalar seed for every child accidentally
+    couples their Markov chains, and using one prediction generator for all
+    heads does the same to conditional Gaussian logit draws.  Partition one
+    :class:`~numpy.random.SeedSequence` into disjoint streams instead.  The
+    returned integer states keep the public ``random_state`` contract intact
+    for the child estimators while allowing a fitted parent to reproduce the
+    same posterior-predictive Monte Carlo estimate on every call.
+    """
+    n_heads = int(n_heads)
+    if n_heads < 1:
+        return (), ()
+    children = np.random.SeedSequence(random_state).spawn(2 * n_heads)
+    states = tuple(
+        int(child.generate_state(1, dtype=np.uint64)[0]) for child in children
+    )
+    return states[:n_heads], states[n_heads:]
 
 
 def _ess_1d(x):
@@ -301,6 +324,21 @@ def _warn_if_unconverged(ess, rhat, n_kept):
 # MH samplers on global scale factors
 # ---------------------------------------------------------------------------
 
+def _scale_start(min_f, max_f, log_f_prior_mean):
+    """Validate the support and initialize within it, in log coordinates."""
+    lower = 1e-3 if min_f is None else float(min_f)
+    upper = float(max_f)
+    mean = float(log_f_prior_mean)
+    if not (np.isfinite(lower) and np.isfinite(upper) and 0 < lower < upper):
+        raise ValueError("scale bounds must be finite and satisfy 0 < min_f < max_f")
+    if not np.isfinite(mean):
+        raise ValueError("log_f_prior_mean must be finite")
+    # Clip before exponentiation: a truncated normal can have its underlying
+    # mean outside its support, but the initial chain state must be inside it.
+    start = np.exp(np.clip(mean, np.log(lower), np.log(upper)))
+    return lower, upper, float(np.clip(start, lower, upper))
+
+
 def _valid_f(f_lam, f_kap, f_sig, min_f, max_f, sample_sigma):
     if not (min_f <= f_lam <= max_f and min_f <= f_kap <= max_f):
         return False
@@ -330,13 +368,10 @@ def _mh_global_gaussian(
     rng = np.random.default_rng(rng)
     M = Z.T @ Z
     Zty = Z.T @ y
-    min_f = 1e-3 if min_f is None else float(min_f)
-    max_f = float(max_f)
+    min_f, max_f, f0 = _scale_start(min_f, max_f, log_f_prior_mean)
     mu = np.full(3 if sample_sigma else 2, float(log_f_prior_mean))
 
     dim = 3 if sample_sigma else 2
-    # start at max(1, exp(prior mean)) so we begin inside the allowed region
-    f0 = float(max(min_f, np.exp(log_f_prior_mean)))
     log_f = np.full(dim, np.log(f0))
     f_lam = f_kap = f0
     f_sig = f0 if sample_sigma else 1.0
@@ -412,10 +447,8 @@ def _mh_global_logistic(
     max_stored=_MAX_STORED_DRAWS,
 ):
     rng = np.random.default_rng(rng)
-    min_f = 1e-3 if min_f is None else float(min_f)
-    max_f = float(max_f)
+    min_f, max_f, f0 = _scale_start(min_f, max_f, log_f_prior_mean)
     mu = np.full(2, float(log_f_prior_mean))
-    f0 = float(max(min_f, np.exp(log_f_prior_mean)))
     log_f = np.full(2, np.log(f0))
     f_lam = f_kap = f0
     _set_scales(blocks, base_lams, base_kaps, f_lam, f_kap)
@@ -553,7 +586,8 @@ def fit_gaussian_si(
     samples, accept_rate, per_chain, steps = _run_chains(
         _chain, n_chains, random_state
     )
-    ess, rhat = _chain_diagnostics(per_chain, ("f_lam", "f_kap", "f_sig"))
+    diagnostic_keys = ("f_lam", "f_kap", "f_sig") if sample_sigma else ("f_lam", "f_kap")
+    ess, rhat = _chain_diagnostics(per_chain, diagnostic_keys)
     _warn_if_unconverged(ess, rhat, len(samples))
     if not samples:
         samples = [dict(
@@ -576,12 +610,12 @@ def fit_gaussian_si(
     f_kap_bar = float(np.mean([s["f_kap"] for s in samples]))
     _set_scales(blocks, base_lams, base_kaps, f_lam_bar, f_kap_bar)
     a = _assemble_precision(blocks)
-    _, beta_f, Sigma_f = _gaussian_log_evidence(Z, y, blocks, sigma2_mean)
-    edf = {}
-    for b in blocks:
-        if isinstance(b, _InterceptSpec):
-            continue
-        edf[b.name] = b.edf(a[b.sl], np.diag(Sigma_f)[b.sl])
+    # edf_ is the usual tr(I - A Sigma) at the posterior-mean scale factors.
+    # Sigma_ below is the mixture covariance for prediction introspection;
+    # applying the edf formula to Sigma_mix can go negative because the
+    # between-draw variance of beta is not a conditional Gaussian posterior.
+    _, _, Sigma_f = _gaussian_log_evidence(Z, y, blocks, sigma2_mean)
+    edf = {b.name: b.edf(a[b.sl], np.diag(Sigma_f)[b.sl]) for b in blocks}
 
     out = dict(
         beta=beta_mean,
@@ -667,12 +701,10 @@ def fit_logistic_si(
     f_kap_bar = float(np.mean([s["f_kap"] for s in samples]))
     _set_scales(blocks, base_lams, base_kaps, f_lam_bar, f_kap_bar)
     a = _assemble_precision(blocks)
+    # edf_ at mean-scale conditional posterior; Sigma_ is the mixture. See
+    # the gaussian SI note above.
     _, _, Sigma_f = _logistic_log_evidence(Z, y, blocks, beta0=beta_mean)
-    edf = {}
-    for b in blocks:
-        if isinstance(b, _InterceptSpec):
-            continue
-        edf[b.name] = b.edf(a[b.sl], np.diag(Sigma_f)[b.sl])
+    edf = {b.name: b.edf(a[b.sl], np.diag(Sigma_f)[b.sl]) for b in blocks}
 
     out = dict(
         beta=beta_mean,
@@ -972,7 +1004,8 @@ class SRAERegressorSI(_SIMixin, SRAERegressor):
         Auto-dispatch only: features with at most this many distinct values
         receive a :class:`~srae.blocks.LinearBlock`. Prefer
         ``feature_types='factor'`` for nominal or non-monotone low-cardinality
-        effects; ``0`` disables the auto rule.
+        effects, which ``fit`` warns about and lists in ``needs_factor_``;
+        ``0`` disables the auto rule.
 
     feature_types : None, str, sequence of str, or dict, default=None
         Per-feature block choice. See :class:`~srae.SRAERegressor`.
@@ -984,10 +1017,12 @@ class SRAERegressorSI(_SIMixin, SRAERegressor):
         Maximum number of retained interaction surfaces.
 
     max_screen_pairs : int, default=40
-        Candidate pairs scored by full evidence.
+        Candidate pairs scored by full evidence; above this a tensor-surrogate
+        pre-filter ranks them. See :class:`~srae.SRAERegressor`.
 
     interaction_gain_threshold : float, default=4.0
-        Minimum evidence gain, in nats, to retain a pair.
+        Minimum evidence gain, in nats, to admit a pair. Pairs are admitted one
+        at a time with a refit between. See :class:`~srae.SRAERegressor`.
 
     max_iter : int, default=200
         Maximum EM iterations for the stage-1 MAP fit.
@@ -1115,6 +1150,14 @@ class SRAERegressorSI(_SIMixin, SRAERegressor):
     Sigma_ : ndarray
         Mixture covariance :math:`\\mathbb{E}_f[\\Sigma_f] +
         \\operatorname{Var}_f[\\beta_f]`, by the law of total variance.
+        This is for introspection of predictive uncertainty; it is **not**
+        the conditional covariance that ``edf_`` is computed from.
+
+    edf_ : dict of str to float
+        Effective degrees of freedom at the posterior-mean scale factors,
+        using the conditional Gaussian / Laplace covariance there. Do not
+        expect ``sum_i (1 - a_i Sigma_ii)`` on ``Sigma_`` to recover these
+        values: the mixture diagonal is larger.
 
     See Also
     --------
@@ -1160,7 +1203,7 @@ class SRAERegressorSI(_SIMixin, SRAERegressor):
         :math:`\\sigma^2(f) / n_{\\mathrm{train}}` on each draw (same as
         :meth:`~srae.SRAERegressor.predict`).
         """
-        Z = self._design(self._coerce(X))
+        Z = self._design(self._coerce_predict(X))
         samples = _array_draws(getattr(self, "samples_", None) or [])
         if not samples:
             return super().predict(X, return_std=return_std)
@@ -1194,9 +1237,9 @@ class SRAEClassifierSI(_SIMixin, SRAEClassifier):
     :math:`(f_\\lambda, f_\\kappa)` only. For a binary fit,
     :meth:`predict_proba` averages the moderated probabilities
     :math:`\\operatorname{sigmoid}(\\mu / \\sqrt{1 + \\pi\\nu/8})` across
-    posterior draws. For multiclass, it pairs one posterior logit draw from
-    each independently fitted one-vs-rest head, applies a softmax, and averages
-    the resulting probability vectors.
+    posterior draws. For multiclass, it pairs one conditional-Gaussian
+    posterior logit draw from each independently fitted one-vs-rest head,
+    applies a softmax, and averages the resulting probability vectors.
 
     Read more in the :ref:`User Guide <axis_hyperprior>`.
 
@@ -1209,7 +1252,8 @@ class SRAEClassifierSI(_SIMixin, SRAEClassifier):
         Auto-dispatch only: features with at most this many distinct values
         receive a :class:`~srae.blocks.LinearBlock`. Prefer
         ``feature_types='factor'`` for nominal or non-monotone low-cardinality
-        effects; ``0`` disables the auto rule.
+        effects, which ``fit`` warns about and lists in ``needs_factor_``;
+        ``0`` disables the auto rule.
 
     feature_types : None, str, sequence of str, or dict, default=None
         Per-feature block choice. See :class:`~srae.SRAERegressor`.
@@ -1221,10 +1265,12 @@ class SRAEClassifierSI(_SIMixin, SRAEClassifier):
         Maximum number of retained interaction surfaces.
 
     max_screen_pairs : int, default=40
-        Candidate pairs scored by full evidence.
+        Candidate pairs scored by full evidence; above this a tensor-surrogate
+        pre-filter ranks them. See :class:`~srae.SRAERegressor`.
 
     interaction_gain_threshold : float, default=4.0
-        Minimum evidence gain, in nats, to retain a pair.
+        Minimum evidence gain, in nats, to admit a pair. Pairs are admitted one
+        at a time with a refit between. See :class:`~srae.SRAERegressor`.
 
     max_iter : int, default=200
         Maximum iterations for the stage-1 MAP; capped at 100 internally.
@@ -1364,36 +1410,96 @@ class SRAEClassifierSI(_SIMixin, SRAEClassifier):
         super()._finalize(y, fit)
         self._store_si_diagnostics(fit)
 
-    def _si_sample_logits(self, X):
-        """Per-sample linear predictors, shape ``(n_draws, n_samples)``.
+    def _si_sample_logits(self, X, rng=None):
+        """Draw posterior logits, shape ``(n_draws, n_samples)``.
 
-        Falls back to the stage-1 MAP predictor when no draws were retained, so
-        the caller always gets at least one row.
+        Each stored scale draw carries the conditional Laplace approximation
+        ``N(beta, Sigma)``.  For every row, a draw from its corresponding
+        marginal logit distribution is therefore
+
+        ``z @ beta + Normal(0, z @ Sigma @ z)``.
+
+        Sampling that term is essential for multiclass softmax prediction:
+        passing only ``z @ beta`` into a non-linear softmax discards the
+        coefficient uncertainty stored in ``Sigma``.  One standard-normal
+        variate is shared across rows for each stored draw.  That preserves the
+        correct marginal Gaussian logit distribution at every row (the only
+        quantity ``predict_proba`` returns), keeps duplicate rows identical,
+        and avoids an unnecessary dense coefficient factorization per draw.
+
+        ``rng`` may be a seed or ``Generator``.  With its default, a fitted
+        multiclass head uses the parent-assigned independent prediction stream;
+        otherwise a standalone binary SI estimator uses ``random_state``.  This
+        makes posterior-predictive probabilities reproducible without sharing
+        random variates across one-vs-rest heads.
+
+        Falls back to the final fitted Gaussian approximation when no thinned
+        coefficient draws were retained, so the caller always gets at least one
+        posterior logit draw.
+
+        A private helper: the public entry point that reached here has already
+        checked ``X`` against the fitted design, so re-checking would only
+        re-emit the warning against a frame inside this file rather than the
+        caller's own line.
         """
         Z = self._design(self._coerce(X))
+        if rng is None:
+            rng = getattr(self, "_si_prediction_seed_", self.random_state)
+        rng = np.random.default_rng(rng)
+
         samples = _array_draws(getattr(self, "samples_", None) or [])
         if not samples:
-            return (Z @ self.beta_)[None, :]
-        return np.stack([Z @ s["beta"] for s in samples], axis=0)
+            samples = [dict(beta=self.beta_, Sigma=self.Sigma_)]
+
+        logits = []
+        for s in samples:
+            mu = Z @ s["beta"]
+            var = np.clip(
+                np.einsum("ij,jk,ik->i", Z, s["Sigma"], Z), 0, None
+            )
+            logits.append(mu + np.sqrt(var) * rng.standard_normal())
+        return np.stack(logits, axis=0)
 
     def _multiclass_proba(self, X):
         """Softmax coupling that keeps the scale integration.
 
-        The one-vs-rest heads are fitted independently, so their posteriors are
-        independent and drawing one sample from each is a valid Monte Carlo draw
-        from the product posterior.  Pairing draws by index, softmaxing each
-        paired K-vector, and averaging the resulting probability vectors
-        therefore integrates over the global scales rather than discarding them.
+        The one-vs-rest heads are fitted with distinct ``random_state`` values
+        from :func:`_multiclass_si_seed_streams`, so their MH chains are
+        independent given the data. Drawing one conditional Gaussian logit
+        sample from each and pairing those draws is then a Monte Carlo sample
+        from the product posterior. Softmaxing each paired K-vector and
+        averaging integrates both the global scale mixture and the stored
+        coefficient covariance.
 
         Collapsing to the posterior mean logit first would not be the same
         thing: softmax is non-linear, so averaging logits and then softmaxing
         understates predictive uncertainty relative to averaging probabilities.
+
+        Link handling: SI has no joint multinomial engine. The inherited
+        default ``multiclass_link="joint"`` therefore uses this paired-draw
+        path (the scale-integrated analogue of a joint predictive). Legacy
+        ``"softmax"`` does the same here, because an unmoderated mean-logit
+        softmax would drop the scale uncertainty the SI heads carry.
+        ``"normalized_ovr"`` moderates each head and row-normalizes.
         """
-        if getattr(self, "multiclass_link", "softmax") == "normalized_ovr":
+        # One check for both links: the heads are fitted on the parent's
+        # coerced array and carry no feature names, so nothing downstream would
+        # notice reordered columns.
+        X = self._coerce_predict(X)
+        link = getattr(self, "multiclass_link", "joint")
+        if link == "normalized_ovr":
             P = np.column_stack([e.predict_proba(X)[:, 1] for e in self.estimators_])
             return P / P.sum(axis=1, keepdims=True)
 
-        per_head = [e._si_sample_logits(X) for e in self.estimators_]
+        prediction_seeds = getattr(self, "_si_head_prediction_seeds_", ())
+        if len(prediction_seeds) != len(self.estimators_):
+            _, prediction_seeds = _multiclass_si_seed_streams(
+                self.random_state, len(self.estimators_)
+            )
+        per_head = [
+            e._si_sample_logits(X, rng=seed)
+            for e, seed in zip(self.estimators_, prediction_seeds)
+        ]
         n_draws = min(head.shape[0] for head in per_head)
         total = None
         for d in range(n_draws):
@@ -1408,7 +1514,7 @@ class SRAEClassifierSI(_SIMixin, SRAEClassifier):
         if self._is_multiclass:
             return self._multiclass_proba(X)
 
-        Z = self._design(self._coerce(X))
+        Z = self._design(self._coerce_predict(X))
         samples = _array_draws(getattr(self, "samples_", None) or [])
         if not samples:
             return super().predict_proba(X)
@@ -1425,20 +1531,45 @@ class SRAEClassifierSI(_SIMixin, SRAEClassifier):
     def fit(self, X, y):
         self._set_sklearn_fit_attrs(X)
         Xa = self._coerce(X)
-        y = np.asarray(y).ravel()
-        self.classes_ = np.unique(y)
+        y, classes = self._coerce_classification_y(y)
+        if Xa.shape[0] != y.shape[0]:
+            raise ValueError(
+                f"X and y have incompatible lengths: {Xa.shape[0]} vs {y.shape[0]}"
+            )
+        self.classes_ = classes
         if len(self.classes_) < 2:
             raise ValueError("need at least 2 classes")
+        # No joint multinomial analogue on the SI path.
+        self._joint_ = None
+        self.joint_ = None
         if len(self.classes_) == 2:
             self.estimators_ = None
             y01 = (y == self.classes_[1]).astype(float)
             _BaseSRAE.fit(self, X, y01)
             return self
 
+        for attr in ("beta_", "Sigma_", "evidence_history_", "edf_",
+                     "n_iter_", "at_boundary_"):
+            if hasattr(self, attr):
+                delattr(self, attr)
         self.estimators_ = []
+        fit_seeds, prediction_seeds = _multiclass_si_seed_streams(
+            self.random_state, len(self.classes_)
+        )
+        # Retain these for auditable/reproducible posterior prediction.  Child
+        # estimators expose their fit seed through ``random_state``; prediction
+        # seeds are kept separately so their conditional-Gaussian draws do not
+        # replay the chain stream.
+        self._si_head_fit_seeds_ = fit_seeds
+        self._si_head_prediction_seeds_ = prediction_seeds
         cls = type(self)
-        for c in self.classes_:
-            est = cls(**_si_constructor_kwargs(self))
+        for c, fit_seed, prediction_seed in zip(
+            self.classes_, fit_seeds, prediction_seeds
+        ):
+            child_kwargs = _si_constructor_kwargs(self)
+            child_kwargs["random_state"] = fit_seed
+            est = cls(**child_kwargs)
+            est._si_prediction_seed_ = prediction_seed
             est.feature_names = list(self.feature_names_)
             est.fit(Xa, (y == c).astype(float))
             self.estimators_.append(est)
@@ -1447,6 +1578,10 @@ class SRAEClassifierSI(_SIMixin, SRAEClassifier):
             for c, est in zip(self.classes_, self.estimators_)
             for info in est.interactions_
         ]
+        self.needs_factor_ = self._needs_factor_from_heads()
+        kinds = self._kinds_from_heads()
+        if kinds is not None:
+            self.feature_kinds_ = kinds
         self.evidence_ = float(sum(e.evidence_ for e in self.estimators_))
         self._aggregate_si_diagnostics_from_estimators()
         return self
@@ -1592,8 +1727,8 @@ class SRAEClassifierSIPooled(SRAEClassifierSI):
     pruning, an edf budget and holdout calibration. Stage 2 samples global
     scale factors :math:`(f_\\lambda, f_\\kappa)` with :math:`f \\ge`
     ``min_f`` relative to that base. Binary predictions average moderated
-    probabilities; multiclass predictions average paired-draw softmax
-    probabilities.
+    probabilities; multiclass predictions average softmax probabilities from
+    paired conditional-Gaussian posterior logit draws.
 
     Behaviourally equivalent to ``SRAEClassifierSI(base='pooled', ...)``; the
     explicit signature exists so scikit-learn's ``get_params`` / ``clone``
