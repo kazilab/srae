@@ -9,6 +9,583 @@ hatch, if there is one.
 
 The single source of truth for the version is `srae/_metadata.py`.
 
+## [Unreleased]
+
+### Added
+
+- **Docker image for the workbench.** `Dockerfile` and `docker-compose.yml`
+  publish the FastAPI app on `127.0.0.1:8770`. The container binds
+  `0.0.0.0` internally; `SRAE_ALLOWED_HOSTS` lists extra `Host` values for a
+  reverse proxy or Cloudflare Tunnel. Origin checks compare hostnames so an
+  HTTPS public origin in front of HTTP to the container is accepted.
+
+### Fixed
+
+- **Gaussian screening invented structure at the variance floor.** The
+  noise-only likelihood substituted `RSS / sigma2 = n` even when `sigma2`
+  was floored at `1e-12`. For a constant response this understated the null
+  by `n/2`, selecting false interactions and flagging false `needs_factor_`
+  warnings. Both screens now share the actual zero-mean Gaussian likelihood
+  with its profiled, floored variance and actual residual sum of squares.
+
+- **Skewed spline knots turned curvature into null-space effects.** The
+  relative eigenvalue cutoff on the squared roughness operator could retain
+  eight or nine null directions instead of one. The integral-penalty path
+  now constructs the affine null space explicitly and uses an SVD of a
+  square root of the penalty on its complement. Positive curvature modes
+  stay positive; centering leaves one straight-line null direction. The
+  legacy difference-penalty path is preserved. Fitted results can change on
+  knot grids that previously lost curvature directions.
+
+- **Scale samplers started outside their truncated-prior support.** An
+  underlying log-prior mean above `log(max_f)` could initialize every draw
+  above `max_f`, where adaptation then stranded the chain. Both samplers
+  now initialize within both bounds, clipping in log coordinates before
+  exponentiation, and reject non-finite or invalid bounds and prior means.
+
+- **Fixed noise variance manufactured failed SI convergence diagnostics.**
+  With `sample_sigma=False`, the intentionally constant `f_sig` was assigned
+  one effective sample per chain and controlled the reported worst-case
+  ESS. Gaussian SI now computes ESS and R-hat only for sampled coordinates.
+
+- **Pooled `loo_scale_factor_` / `loo_elpd_` mirrored holdout scores.** Under the
+  default `holdout_calibrate=True`, both were set from the holdout factor/score
+  even though LOO never ran. They are now `None` unless `loo_calibrate=True`.
+
+- **SI `_multiclass_proba` used a dead `getattr(..., "softmax")` default.** The
+  class attribute is always `"joint"`; the default is now `"joint"`, and the
+  docstring states that SI has no joint multinomial engine so `"joint"` (and
+  legacy `"softmax"`) use the paired-draw product-posterior path.
+
+- **Binary→multiclass refits left stale `beta_` / `Sigma_` / histories.** Those
+  attributes are documented as binary-only but survived on the multiclass
+  parent beside `estimators_`. They are now deleted when entering the
+  one-vs-rest path (plain, pooled, and SI).
+
+- **Pooled `evidence_history_[-1]` disagreed with `evidence_`.** Prune,
+  budget, and calibration refreshed the returned evidence without appending
+  it to the history. Both Gaussian and logistic pooled engines now record
+  that final value.
+
+- **Joint multiclass `predict_proba` used a single average contrast
+  variance.** Softmax is nonlinear, so shrinking mean logits by
+  \(\bar\nu\) is not the Laplace posterior predictive. The joint link now
+  Monte Carlo averages softmaxed draws from \(N(\hat\beta,\Sigma)\) in the
+  sum-to-zero contrast basis (fixed draw count and seed).
+
+- **SI `edf_` vs mixture `Sigma_` documented rather than forced equal.**
+  Computing `edf_` from the mixture covariance made values negative (the
+  between-draw variance of `beta` is not a conditional Gaussian posterior).
+  `edf_` stays at the mean-scale conditional covariance; docstrings and the
+  variants guide now state that `1 - a_i Sigma_ii` on returned `Sigma_` need
+  not recover `edf_`.
+
+- **`predict_interval` accepted invalid `level` values.** Levels outside
+  `(0, 1)` produced NaNs, reversed bounds, or infinite widths. The method
+  now raises `ValueError` unless `0 < level < 1`.
+
+- **`joint_` was never set to `None` on decline, and went stale on refit.**
+  Decline / failure paths wrote only `_joint_ = None`, so a fresh declined fit
+  raised `AttributeError` on the documented public `joint_`, and a successful
+  fit followed by a declined refit kept the previous dataset's joint dict while
+  predicting from the fallback link. Both decline paths (and a binary refit)
+  now set `joint_ = None` as well. The oversized-decline test asserts on the
+  public attribute; a new refit test pins the stale-dict case.
+
+- **`plot_interaction` built a dense linspace over factor codes.** Off-level
+  grid points were zeroed by the unseen-level tensor guard and emitted a
+  `RuntimeWarning`, leaving a nearly blank heatmap. Factor sides now evaluate
+  on the fitted levels (as `shape_function` already did); continuous sides keep
+  a linspace. Other factor columns held fixed in the grid use a real training
+  level rather than a numeric midpoint.
+
+- **Pooled / SI `edf_` omitted `(intercept)`.** The plain classifier reports it;
+  `_total_edf` and the SI edf assembly skipped `_InterceptSpec`, so
+  `sum(edf_.values())` across variants was off by ~1. The edf dict now includes
+  the intercept; the pooled capacity budget total still excludes it.
+
+- **`_map_multinomial`'s Newton step still called bare `cho_factor`.** It now
+  goes through `_cho` like the other factorizations, keeping the `lstsq`
+  fallback only when even the ridge retries fail.
+
+### Documentation
+
+- Corrected the interaction pre-filter surrogate marginal formula in
+  `interactions.rst`: the code scales the whole `[c, c²]` block by
+  `sd(c)`, not columnwise `[z, z²]` with standardized `z`.
+- Softened the claim that conditional logistic screening always lies below a
+  joint refit; noted the counterexample class where a positive screen gain
+  can accompany a negative joint evidence change (user guide and README).
+- Updated the multiclass probability section for Monte Carlo joint
+  prediction; `predict_proba` Returns text matches the joint default.
+- Marked `benchmarks/RESULTS.md` as historical for 0.0.10 and noted that SI
+  coverage there is not uniformly closer to nominal than Type-II; README /
+  variants guide tell readers to regenerate before quoting current numbers.
+- Documented that SI `edf_` is mean-scale while `Sigma_` is the mixture.
+
+- **Joint multinomial EM updated the intercept precision.** `_InterceptSpec`
+  is a fixed nearly-flat prior (`kap = 1e-6`) whose binary `em_update` is a
+  no-op, but `fit_multinomial_eb` called `_em_update_shared`, which wrote a
+  data-dependent `kap` and could shrink class baselines toward `1/K`.
+  `BlockSpec.updates_hypers` now gates both update paths; the intercept sets
+  it to `False`. Multiclass joint fits keep `kap = 1e-6`, and K=2 with an
+  explicit intercept block again matches logistic evidence (the contrast-space
+  reparametrization still scales the frozen prior by `d^2 = 2`).
+
+- **Gaussian LOO ELPD used the wrong predictive variance.**
+  `_gaussian_loo_elpd` scored leave-one-out residuals under variance
+  `sigma2` instead of `sigma2 / (1 - h_i)`, dropping the `log(1 - h)` term.
+  Only affects `loo_calibrate=True` (off by default).
+
+- **Pooled Gaussian prune/budget read edf from a new `A` against an old
+  `Sigma`.** `_run_gaussian_em` now refreshes the posterior after the final
+  M-step, matching the core Type-II engine.
+
+- **Pooled holdout calibration left `sigma2` stale after tightening
+  precisions.** After calibration the engine re-estimates
+  `sigma2 = (RSS + tr(Z Sigma Z')) / n` and refreshes the posterior once more
+  so returned noise matches the calibrated prior.
+
+- **Pooled and scale-integration Gaussian paths still called bare
+  `cho_factor`.** They now use `inference._cho`, so near-collinear designs get
+  the same diagonal-jitter recovery as the main engines instead of aborting.
+
+- **Reordered DataFrame columns silently produced wrong predictions.** Every
+  block indexes its column by fit-time *position*, and no predict path compared
+  `X` against `feature_names_in_`, so a frame whose columns were merely permuted
+  was scored with each shape function evaluated on someone else's feature — no
+  error, no warning. Measured on three features: regression predictions moved by
+  up to 12 units and class probabilities by 0.997. A renamed column passed just
+  as quietly, and a wrong column count surfaced as `IndexError: index 2 is out of
+  bounds`. This was the only defect in the batch that corrupted results instead
+  of raising.
+
+  Prediction now validates `X` against the fitted design, following sklearn's
+  semantics since these estimators advertise sklearn compatibility: a name
+  mismatch raises `ValueError` (distinguishing "same names, different order",
+  with the `X[list(model.feature_names_in_)]` remedy, from missing/unexpected
+  names), a count mismatch raises, and a mismatch in whether names are present
+  at all warns. Reindexing reproduces the original prediction exactly, so this
+  is a guard rather than a behaviour change. Covered for all four estimator
+  families across regression, binary and multiclass, on `predict`,
+  `predict_proba` and `decision_function`.
+
+  Multiclass parents check once, at the parent. Their one-vs-rest heads are
+  fitted on the parent's already-coerced array and so carry no feature names of
+  their own; the parent is the only object able to compare `X` against what fit
+  saw.
+
+- **`feature_names_in_` was set from the `feature_names` *parameter*.** Its own
+  docstring says "column names seen during `fit`. Defined only when `X` has
+  them", and sklearn defines it the same way, but it was also being filled in
+  from the constructor argument. That made every model built with explicit
+  labels — including the multiclass heads, which are always constructed with
+  them — claim names its training array never had. Once prediction started
+  checking names, such a model warned about the very array it was trained on.
+  It now comes from the data only; component labels remain in `feature_names_`.
+
+- **`plot_interaction` raised `AttributeError` on a multiclass parent.** It read
+  `model._xmin`, which only a binary or regression fit sets, so the failure was
+  an unrelated-looking missing attribute. A multiclass parent holds the union of
+  the pairs its heads admitted but has no `beta_` of its own (documented as
+  binary-only) and no training range, so the surface genuinely only exists per
+  head. It now takes `cls=<class label>` and delegates, matching
+  `SRAEClassifier.shape_function`, and names the available classes when `cls` is
+  omitted.
+
+- **`SRAEClassifier`'s docstring described the 0.0.6-0.0.9 multiclass path, not
+  the shipped one.** The summary said multiclass log-odds are "coupled through a
+  softmax" and that the default "does not apply binary moderation to each head",
+  and the Notes called a joint multinomial Laplace approximation future work.
+  The default has been `multiclass_link="joint"` since 0.0.10: the one-vs-rest
+  heads discover structure, the union is refitted as one joint multinomial
+  model, and its logits *are* moderated — toward `1/K`, by a single factor per
+  row, reducing exactly to the binary case at `K = 2`. Nothing in the code was
+  wrong; the documentation described a model the user was not getting, which is
+  worse for anyone reasoning about the math than a missing docstring.
+
+  Two adjacent claims went with it. `evidence_` was documented as "for
+  multiclass, the sum over sub-models"; it is the joint value, and falls back to
+  the sum only when the joint fit is skipped or fails (both already warn). An
+  internal comment described the joint model as "a contrast parametrization
+  against a reference class" — it is sum-to-zero, as `_contrast_basis` says.
+
+- **`fit_multinomial_eb` documented a reference-class parametrization.** It said
+  the `K - 1` free predictors use "class 0 as reference"; they are coordinates in
+  the sum-to-zero subspace via `_contrast_basis`, whose own docstring explains
+  why a reference class would be wrong — it shrinks every logit toward whichever
+  class happened to be labelled first.
+
+- **The Newton line search could accept a point worse than the one it started
+  from.** In `_map_logistic` and `_map_multinomial`, if all 30 backtracking
+  steps failed the last candidate was taken anyway, moving the iterate away from
+  the MAP under an indefinite or badly scaled Hessian. A failed line search now
+  keeps the last good point and stops.
+
+- **`SRAERegressor.score` raised `ZeroDivisionError` on a constant `y`.** The
+  total sum of squares is zero there and the ratio is undefined, but a target
+  that happens to be constant in a test split is a data property, not an error.
+  Now follows `sklearn.metrics.r2_score`: 1.0 if the prediction is exact, 0.0
+  otherwise.
+
+- **`max_iter=0` raised `UnboundLocalError`.** `for it in range(0)` never binds
+  `it`, and every engine then computed `n_iter = it + 1`. The engines are public,
+  so they are fixed rather than guarded at the estimator: `n_iter` is now 0.
+
+- **Cholesky failures aborted the whole fit in the Gaussian and logistic
+  engines.** Only the multinomial Newton step had a fallback. Every matrix
+  factorized in `inference` is a Gram matrix plus a positive diagonal precision
+  and so is positive definite in exact arithmetic, but `cho_factor` still fails
+  on a near-collinear design once some `a_i` is small enough that rounding
+  dominates. All six sites now go through `_cho`, which retries on an escalating
+  relative ridge and returns a *factor* — callers need the log-determinant, which
+  an `lstsq` fallback does not provide. Jitter below `1e-8` is numerically
+  invisible; at or above it the fit is perturbed enough to warn. A matrix that a
+  1e-2 ridge cannot repair still raises, now with a message naming the likely
+  cause.
+
+- **An unseen factor level picked up an interaction out of the purification
+  correction.** An unseen level matches no indicator, so its tensor row is
+  structurally zero — the block has no basis function covering it. The
+  correction `P @ purify_coef_` is *not* zero there, since `P` still carries the
+  intercept and the parent main-effect columns, so `T - P @ coef` returned a
+  surface built entirely from the correction term. Purification exists to remove
+  main-effect content from a real tensor row; applied to a structurally absent
+  one it manufactures an interaction. Measured on a 3-level factor crossed with
+  a continuous feature, an unseen level took a tensor contribution of about +5 on
+  a response of order 1. Such rows are now zeroed — matching the documented
+  reference-level fallback of the main effect — and warned about.
+
+- **`FactorBlock` silently coded NaN as the reference level.** `==` is false for
+  NaN, so a missing value fell through every free dummy onto the dropped
+  category — an imputation, and the one the caller is least likely to have
+  chosen. `fit` and `transform` now reject non-finite input.
+
+### Added
+
+- **`feature_kinds_`: the realized basis per input column.** `feature_types_`
+  records the *request*, so under the default `feature_types='auto'` it reads
+  `['auto', 'auto', ...]` whatever auto-dispatch actually built — the one thing
+  a reader of it wants to know. The realized kind was recoverable only by
+  walking `blocks_` (which also holds the intercept and the tensor blocks) or
+  by reading `summary()`, which is ranked by importance rather than in input
+  order. `feature_kinds_` gives `['spline', 'linear', 'spline']` aligned with
+  `feature_names_`, on every estimator and every path; multiclass parents take
+  it from their heads, which resolve identically on the same columns and are
+  checked for agreement rather than assumed to agree.
+
+### Documentation
+
+- **Renamed `doc/` to `docs/`** so README, installation instructions, and
+  `.readthedocs.yaml` resolve. Added `.github/workflows/ci.yml` for the
+  claimed Python 3.12/3.13 pytest + Sphinx + sdist matrix.
+- Refreshed stale user-guide copy: greedy re-screening in
+  `interactions.rst` "Both paths", LinearBlock `needs_factor_` warning,
+  tensor roughness (not ridge) wording, preprocessing validation,
+  pooled multiclass `normalized_ovr` fallback, quick-start `n_coef`
+  illustration, and README / sklearn-compat verification claims.
+
+- **`interaction_gain_threshold` still described the retired ridge.** Its
+  docstring said the default "is calibrated against a specific tensor basis
+  convention -- a ridge on tensor B-spline coefficients is not invariant to how
+  the marginals are parametrized -- so it does not transfer to a differently
+  parametrized tensor basis." 0.0.8 replaced that ridge with a roughness
+  penalty that *is* a functional of the fitted surface: basis dependence of the
+  gain went from 1.7 nats to 8e-11. The threshold has not been tied to a
+  coefficient convention since, only to the structural choices (marginal
+  resolution, purification, the isotropic combination), which the user guide
+  already said and the docstring contradicted.
+
+- **The two coverage tables disagreed.** `README.md` and
+  `SRAERegressor.predict_interval` quoted different numbers for the same
+  experiment — 86.3/88.5/89.2/89.7 against 85.1/87.4/89.3/89.8, over "40" and
+  "40-60" replicates, with different `SRAERegressorSI` comparisons. Running
+  `benchmarks/run_coverage_sweep.py` reproduces the README exactly, so the
+  docstring was the stale copy; it now matches, and says that both come from
+  that one command rather than being maintained by hand. The n=200
+  scale-integrated figure was re-measured at the same time (91.7% against
+  89.2%, an overshoot rather than the previously quoted 90.5 against 89.3).
+
+- **Why the joint multiclass parent rebuilds its main blocks** is now stated
+  where it happens, and pinned by a test. It does fit the same basis twice:
+  knots are quantiles of the same column, so parent and heads agree exactly.
+  Sharing the blocks would alias each `BlockSpec`'s mutable `lam`/`kap`, and
+  the joint fit would overwrite the per-class hyperparameters the heads report
+  through `summary()` and `edf_`. The duplicate costs 0.6-1.8% of the
+  multiclass fit, measured at `n=600, p=4, K=3` and `n=2000, p=10, K=4`, which
+  is not worth that hazard. `TestJointParentBasis` now checks both halves — that
+  the two bases are identical, and that a joint refit leaves head
+  hyperparameters untouched.
+
+### Performance
+
+- **The pooled calibration split was quadratic on continuous targets.**
+  `_stratified_holdout_idx` looped over `np.unique(y)` with an O(n) `y == c`
+  scan inside. On a regression target every value is its own level, so it ran
+  once per row — and each such level then held a single row, contributed
+  nothing, and fell through to the random holdout anyway, making the whole
+  quadratic pass wasted work. The Gaussian caller now says `stratify=False`
+  rather than letting `np.unique` discover it the expensive way. The returned
+  indices are *identical*, so no fitted result changes: 4.0 ms to 0.25 ms at
+  n=2000, and 2.1 ms at n=20000 where the old path would have spent roughly
+  250 ms. Stratification is untouched for classification.
+
+### Changed
+
+- **Input contract violations are refused at the boundary, with messages that
+  name the problem.** `X` must be dense, numeric and finite; that was documented
+  but unenforced, so violations surfaced later and less legibly — a sparse matrix
+  became a 0-d array reported as `shape ()`, and a NaN travelled as far as a
+  Cholesky before scipy said "Array must not contain infs or nans", naming
+  neither the column nor which of the two it found. `_coerce` now rejects sparse
+  input by name, reports non-finite values with their column indices, and
+  validates `y`: non-finite is refused, a genuinely multi-output target is
+  refused rather than ravelled into interleaved nonsense, and a column vector is
+  accepted with sklearn's `DataConversionWarning`.
+
+### Not changed
+
+- The screening exception filter catches `ValueError` and not `LinAlgError`
+  explicitly. This was reported as too narrow; it is not.
+  `numpy.linalg.LinAlgError` subclasses `ValueError`, and `scipy.linalg`
+  re-exports the numpy class rather than defining its own, so a failed Cholesky
+  inside `fit_gaussian_eb` and a failed purification `lstsq` are both already
+  caught and skip only their own candidate pair. Naming `LinAlgError` alongside
+  `ValueError` would be redundant, not wider. The comment now says so, since the
+  code reads as if it were relying on an accident.
+
+## [0.0.12] — 2026-08-30
+
+Three independent screening defects, all of which made SRAE report structure it
+should not or miss structure it should. Selected interaction sets change for
+every estimator at `p >= 10`, and change on any design where a strong
+interaction is present.
+
+### Changed
+
+- **The candidate pre-filter is no longer linear in the product.** Affects any
+  fit where `C(p,2) > max_screen_pairs` (default 40, so `p >= 10`).
+
+  Pairs were ranked by the one-degree-of-freedom score statistic of the centered
+  product `x_j * x_k` against the residuals. That statistic is *pure noise* for
+  any surface even in one of its arguments: the product is odd there, so the
+  population inner product is zero however strong the interaction. A pair
+  dropped by the pre-filter is never scored at all, which no
+  `interaction_gain_threshold` or `max_interactions` setting can recover from —
+  strictly worse than a pair that is scored and rejected.
+
+  Measured on `4*|x0|*|x1|` at `p = 30` (435 pairs, 40 kept), the product
+  statistic ranked the true pair 73rd and 301st on two of six seeds, discarding
+  a surface worth roughly 1450 nats before it could be scored. This was
+  documented as a "known blind spot", which understated it.
+
+  Pairs are now ranked by the multi-degree-of-freedom score statistic of a cheap
+  *tensor surrogate*: products of a two-column quadratic marginal basis per side
+  (drop-one indicators for a factor side with at most six levels),
+  residualized against the additive span they sit in, scored in the same metric
+  the full screen uses. It spans `{ab, a²b, ab², a²b²}`, so it sees interactions
+  even in one or both arguments. The true pair now ranks first on all six seeds,
+  and first on `|x0|*x1`, `x0*x1` and `x0^2*x1^2` as well — the extra columns
+  cost nothing on the plain bilinear case. Indicator marginals also make the
+  ranking invariant to how a factor's categories are numbered, matching the
+  tensor block itself.
+
+  The surrogate costs 0.13 ms per pair against 2.6 ms for the purification it
+  avoids, so the filter still pays for itself by a factor of 20. The wider
+  statistic buys recall without costing precision: on an additive truth at
+  `p = 30` over 12 seeds, both the old and the new pre-filter leave 6 spurious
+  pairs above threshold, since the threshold rather than the pre-filter is what
+  gates admission. Two limits remain and are documented: a factor with more than
+  six levels falls back to a quadratic in its numeric codes to keep the
+  surrogate's width bounded, and a surface orthogonal to every degree-two
+  product can still be missed.
+
+- **Interaction blocks are admitted one at a time, with a refit between.**
+  Changes `interactions_` on any design with a strong interaction, and changes
+  the meaning of `screen_gain`.
+
+  Every candidate was scored against residuals from the main-effect fit alone.
+  A genuine surface is still in those residuals, so pairs sharing a feature with
+  it clear the threshold on borrowed signal. On a measured design (`n = 400`,
+  planted `2.0*x0*x1`) the real pair scored 467 nats and `x0*x4` and `x1*x4`
+  scored 8.7 and 6.2 — both above 4.0, neither real. `max_interactions` was
+  bounding the damage rather than the threshold doing its job, which was
+  documented but is not a defensible division of labour.
+
+  Screening now admits the best pair, refits, and rescores the retained
+  candidates against residuals that carry the admitted surface, until nothing
+  clears the threshold or `max_interactions` is reached. Across six seeds of
+  that design admission fell from 1.4 pairs per fit to exactly 1.0, all real,
+  while designs with two genuine interactions still recover both. The expensive
+  pre-filter pass over all `C(p,2)` candidates still happens once, since
+  re-screening rounds pass an explicit shortlist.
+
+  **The shortlist carries every pair scored in the round, not only those above
+  the threshold.** A dominant surface does not only lend signal to its
+  companions, it also *deflates* everything else: the screening baseline is the
+  profiled likelihood at `Var(r)`, and the unmodelled surface is still in `r`,
+  so a genuine but weaker pair is scored against inflated noise. On a measured
+  design (`n = 500`, planted `8.0*x0*x1` alongside a genuine `1.2*x2*x3`),
+  `x2*x3` scored 2.5 nats against the main-effect residuals — under the 4.0
+  threshold — and 217.6 in the very next round once `x0*x1` was admitted; scored
+  with no dominant surface present it is worth about 400. Retaining only the
+  pairs that cleared would have discarded a genuine ~250-nat surface
+  permanently, repeating one stage later the pre-filter defect above: a
+  candidate dropped before it is scored in the round that would have revealed
+  it. Over five seeds of that design the weaker pair is now recovered 5/5,
+  against 4/5 when the shortlist was truncated.
+
+  A gain is therefore comparable to `interaction_gain_threshold` only within the
+  round that produced it, and admission — never retention — is what the
+  threshold gates. Retention costs recall-for-precision at a measured and modest
+  rate: on a purely additive truth at `p = 30` over 24 seeds, spurious
+  admissions go from 0.46 to 0.54 per fit, against a threshold already admitting
+  0.46 there, for about 14% more screening time. The lower count under
+  truncation was an artifact of dropping candidates, not false-discovery
+  control. Per-round cost stays bounded by `max_screen_pairs` and is paid only
+  per admitted block, so a fit that admits nothing is unaffected.
+
+  `screen_gain` is consequently the gain in the round that admitted the block,
+  conditional on every block admitted before it, not a gain against the
+  main-effect fit alone.
+
+### Added
+
+- **`needs_factor_` and a warning for misspecified auto `LinearBlock`s.**
+
+  Auto-dispatch gives a feature with at most `max_linear_card` (default 5)
+  distinct values a single column linear in its numeric codes. For a nominal
+  feature, or one whose effect is non-monotone in those codes, the least-squares
+  slope is near zero and `kappa_j` then shrinks what remains, so the feature is
+  fitted as flat. On a three-level symmetric U-shape with true level spread 2.0,
+  the fitted spread was 0.016 at `edf = 0.209`. The feature did land in
+  `at_boundary_` — which reads as "no effect", the opposite of the truth and the
+  more dangerous of the two readings. The limitation was documented in
+  `max_linear_card`; nothing detected it at fit time.
+
+  `fit` now scores an indicator basis for each auto-assigned `LinearBlock` with
+  at least three levels against the main-effect residuals, using the same
+  evidence machinery and threshold scale as interaction screening (4.0 nats,
+  `_LINEAR_MISFIT_GAIN`), and warns for any feature where the indicators explain
+  substantially more. Those features are listed in `needs_factor_`, which for a
+  multiclass classifier is the ordered union over the one-vs-rest heads —
+  unlike `at_boundary_`, since this is a statement about the design rather than
+  about one head's fit. Over four
+  seeds each, the detector fires on all of a symmetric U-shape, a noisier
+  U-shape, an alternating four-level effect and a monotone-but-convex effect,
+  and on none of a genuinely linear low-cardinality effect, a feature with no
+  effect at all (which also fits flat, and is what the flag has to distinguish
+  itself from), a binary feature, or the same U-shape under
+  `feature_types='factor'`, `feature_types='linear'` or `max_linear_card=2`. An
+  explicit `feature_types='linear'` is never flagged: that is a modelling
+  decision, not a default.
+
+  The remedy — `feature_types='factor'`, or a lower `max_linear_card` — is not
+  applied automatically, because changing a user's basis silently is worse than
+  telling them.
+
+- **Post-selection coverage is now measured** (`TestPostSelectionCoverage`).
+  Every other coverage test in the suite runs with `interactions=False`, so the
+  cost of conditioning intervals on a selected set was undocumented. At nominal
+  90% on a 5-feature additive truth over 12 replicates, forcing all ten
+  candidate pairs in costs about 2 coverage points at `n = 100` and 0.3 at
+  `n = 400`; at the default threshold that truth admits 0.03–0.05 pairs per fit,
+  so the cost is not separable from the 1–3 point small-`n` shortfall that
+  `interactions=False` shows too. Admitting a *genuine* pair does not cost
+  coverage, since it removes bias. The claim that reported uncertainty is
+  optimistic whenever screening fired is therefore directionally right and
+  quantitatively minor at shipped settings; the figures are now in the README,
+  `docs/index.rst` and the estimator docstrings, and pinned by tests.
+
+## [0.0.11] — 2026-08-30
+
+### Changed
+
+- **Classification interaction screening now uses the Bernoulli likelihood.**
+  Selected pairs and their reported `screen_gain` change for classifiers;
+  regression is untouched.
+
+  Candidates were scored with `fit_gaussian_eb` on the gradient-space residuals
+  `y - sigmoid(eta)`, against a Gaussian noise-only baseline. That is
+  misspecified in three ways at once. The conditional variance of those
+  residuals is `mu_i(1-mu_i)`, which varies by row, so a single Gaussian
+  `sigma^2` cannot describe them; the response is Bernoulli, not Gaussian; and
+  a free `sigma^2` rescales the residuals in the fitted model but not in the
+  baseline, which inflates the gain. The screening likelihood was therefore not
+  the fitted likelihood, and the shared 4.0-nat threshold was not comparable
+  across the two paths.
+
+  The candidate block is now fitted *inside* the linear predictor at the frozen
+  main-effect offset and scored by Laplace evidence against the offset-only
+  log-likelihood (`screen_logistic_laplace`). The offset-only model has no free
+  parameters, so the difference is a log Bayes factor for the block under the
+  same likelihood the model is fitted with, with `W = diag(mu(1-mu))` supplied
+  by the likelihood rather than assumed away, and the curvature re-evaluated at
+  the fitted `gamma` rather than frozen at `gamma = 0`.
+
+  Two claims that motivated earlier drafts of this change do **not** hold and
+  are not the reason for it. The baseline `-n/2[log(2*pi*v)+1]` uses the
+  *centered* variance, so it is the fully profiled Gaussian log-likelihood and
+  profiles out the mean as well as the variance; and the residuals are
+  mean-zero anyway, since the intercept's score equation forces
+  `sum(y - mu) ~ 1e-9` at the converged MAP. Neither the baseline nor a mean
+  offset was biasing the gains. Heteroscedasticity, non-Gaussianity, and the
+  free `sigma^2` were.
+
+- **`interaction_gain_threshold` keeps its default of 4.0**, re-measured rather
+  than assumed, as in 0.0.8. Five-feature design with a planted `x0*x1` term,
+  four seeds: planted 8.2 vs 8.4 nats at n=150 and 39.3 vs 39.8 at n=400, best
+  null pair 0.73 vs 0.77 and 0.93 vs 0.89. The scale carries over, so the
+  threshold is unchanged — and on a balanced design the two screens agree
+  closely, which is why the misspecification was invisible in the numbers that
+  originally set the default.
+
+  They diverge under class imbalance. At a 10% base rate, where `mu(1-mu)`
+  spans more than two orders of magnitude, the Gaussian screen overstated the
+  evidence change from an actual joint logistic refit by roughly 47%, while the
+  new screen stayed below it. Over-statement is the dangerous direction for a
+  fixed threshold.
+
+- **The candidate pre-filter is weighted to match.** Above `max_screen_pairs`
+  the cheap ranking is the one-degree-of-freedom score statistic of the
+  centered product; for a Bernoulli response it is now taken in the same metric
+  the screen uses, `(u'r)^2 / (u'Wu)`. Ranking by an unweighted metric would
+  discard candidates the weighted screen would have kept. The unweighted branch
+  is unchanged and still exactly the previous absolute correlation, so
+  regression pre-ranking is bit-for-bit identical.
+
+- **What this does not fix: screening power under a Bernoulli likelihood.**
+  Detection sizes are unchanged — over four seeds the planted pair cleared the
+  threshold in 1/4 seeds at n=80 and 4/4 at n=150 under both the old and the
+  new screen. Binary observations carry intrinsically less information about a
+  smooth interaction surface than Gaussian ones, so a coherent screen shrinks
+  the gap to the Gaussian case only insofar as it stops mis-scoring. The
+  documented `n=80` versus `n=400` contrast was never mostly a misspecification
+  artifact, and the docs no longer imply that it was. The `n=400` test fixture
+  is kept for margin across the four variants; the measured requirement on that
+  design is closer to `n=150`.
+
+  Screening costs roughly 1.4-1.5x more: 0.16s vs 0.11s at n=400 with 10
+  candidate pairs, 0.50s vs 0.32s with 66 pairs filtered to 40.
+
+### Added
+
+- **`screen_logistic_laplace`** in `srae.inference`: the Laplace evidence gain
+  for one block fitted at a fixed offset. Validated against an independent
+  dense recomputation of the Laplace formula at its own MAP, against the
+  stationarity of the penalized score there, and — the check that matters —
+  against the evidence change from a full joint `fit_logistic_eb` refit, which
+  it must approach from below and does.
+
+- **`_map_logistic` takes an `offset`**, which is how the candidate is fitted at
+  a frozen main-effect predictor. `offset=None` and `offset=0` agree exactly.
+
+- **`TestLogisticScreen`** in `tests/test_api.py`: the Laplace assembly, the
+  MAP stationarity, the offset threading, the conservatism against a joint
+  refit *alongside* the Gaussian screen's failure of it on the same data (so
+  the contrast cannot rot), the context carrying the engine's own curvature,
+  the regression path staying Gaussian, and null pairs staying below threshold.
+
 ## [0.0.10] — 2026-08-01
 
 ### Added
@@ -533,6 +1110,7 @@ is asserted to pass for all eight public estimators.
 First release published to PyPI. Changes prior to 0.0.6 are not itemized here;
 this changelog starts with 0.0.6.
 
+[0.0.11]: https://github.com/kazilab/srae/releases/tag/v0.0.11
 [0.0.10]: https://github.com/kazilab/srae/releases/tag/v0.0.10
 [0.0.9]: https://github.com/kazilab/srae/releases/tag/v0.0.9
 [0.0.8]: https://github.com/kazilab/srae/releases/tag/v0.0.8
